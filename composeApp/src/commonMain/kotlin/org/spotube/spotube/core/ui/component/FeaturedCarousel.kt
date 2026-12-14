@@ -63,7 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.HazeColorEffect
@@ -210,9 +210,10 @@ private fun FeaturedCarouselCard(
             }
             .aspectRatio(1f)
             .hazeSource(hazeState)) {
-        AsyncImage(
+        SpotubeAsyncImage(
             model = thumbnailUrl,
             contentDescription = title,
+            targetSize = 320.dp,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop)
 

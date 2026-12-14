@@ -55,7 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import org.spotube.spotube.core.ui.misc.TextWithShimmer
 import org.spotube.spotube.core.ui.misc.shimmerApply
 import org.spotube.spotube.resources.iconsax.Iconsax
@@ -215,9 +215,10 @@ fun CollectionDetails(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(look.ownerSpacing)) {
                 if (ownerImageURL != null) {
-                    AsyncImage(
+                    SpotubeAsyncImage(
                         model = ownerImageURL,
                         contentDescription = ownerName,
+                        targetSize = look.ownerAvatarSize,
                         modifier = Modifier
                             .size(look.ownerAvatarSize)
                             .clip(CircleShape)
@@ -254,9 +255,10 @@ fun CollectionDetails(
                     .shimmerApply(),
                 contentAlignment = Alignment.Center) {
                 if (imageModel != null || imageURL.isNotBlank()) {
-                    AsyncImage(
+                    SpotubeAsyncImage(
                         model = imageModel ?: imageURL,
                         contentDescription = title,
+                        targetSize = 320.dp,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop)
                 } else if (imageResource != null) {

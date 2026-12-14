@@ -39,7 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import com.composeunstyled.Text
 import org.spotube.plugin_interfaces.plugin_apis.metadata.album.MetadataAlbum
 import org.spotube.plugin_interfaces.plugin_apis.metadata.artist.MetadataArtist
@@ -250,9 +250,10 @@ private fun CollapsedCollectionTitle(
                 .shimmerApply(),
             contentAlignment = Alignment.Center) {
             if (imageURL.isNotBlank()) {
-                AsyncImage(
+                SpotubeAsyncImage(
                     model = imageURL,
                     contentDescription = title,
+                    targetSize = look.collapsedArtworkSize,
                     modifier = Modifier.size(look.collapsedArtworkSize),
                     contentScale = ContentScale.Crop)
             } else if (imageResource != null) {

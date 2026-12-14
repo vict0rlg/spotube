@@ -21,7 +21,6 @@ package org.spotube.spotube.modules.shell
 import org.spotube.spotube.core.ui.theming.AppIcon
 import org.spotube.millennium.composables.MillenniumIconButton
 import org.spotube.millennium.composables.MillenniumIconButtonStyle
-import org.spotube.millennium.composables.MillenniumProgress
 import org.spotube.millennium.theme.millenniumSurface
 import org.spotube.millennium.theme.MillenniumTheme
 import androidx.compose.animation.AnimatedVisibilityScope
@@ -52,12 +51,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import org.spotube.spotube.core.audioplayer.AudioPlayerQueue
+import org.spotube.spotube.core.audioplayer.crossfade.NowPlayingDisplay
 import org.spotube.spotube.modules.saved_tracks.SavedTracksViewModel
+import org.koin.compose.koinInject
+import kotlin.time.Duration
 import org.spotube.spotube.modules.saved_tracks.SAVED_TRACKS_COLLECTION_ID
 import org.spotube.spotube.resources.iconsax.Iconsax
 import org.spotube.spotube.resources.iconsax.IconsaxPause
@@ -173,8 +177,8 @@ internal fun FloatingPlayerContent(
                 // Only the surface extends beneath the navigation bar, not the controls.
                 .padding(bottom = FloatingPlayerBottomBleed)
         ) {
-            MillenniumProgress(
-                progress = playerUiState.progress,
+            FloatingPlaybackProgressBar(
+                seekDuration = playerUiState.seekDuration,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(root.progressHeight)
@@ -199,9 +203,10 @@ internal fun FloatingPlayerContent(
                             .background(art.background),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (coverModel != null) AsyncImage(
+                        if (coverModel != null) SpotubeAsyncImage(
                             model = coverModel,
                             contentDescription = playerUiState.title,
+                            targetSize = 64.dp,
                             modifier = Modifier
                                 .fillMaxSize(),
                             contentScale = ContentScale.Crop
@@ -244,6 +249,36 @@ internal fun FloatingPlayerContent(
             }
         }
     }
+}
+
+@Composable
+private fun FloatingPlaybackProgressBar(
+    seekDuration: Duration,
+    modifier: Modifier = Modifier,
+    nowPlaying: NowPlayingDisplay = koinInject()
+) {
+    val positionState = rememberPlaybackPositionState(nowPlaying)
+    val trackColor = MillenniumTheme.colors.muted.copy(alpha = 0.25f)
+    val activeColor = MillenniumTheme.colors.accent
+
+    Box(
+        modifier = modifier.drawBehind {
+            drawRect(color = trackColor)
+            val totalMs = seekDuration.inWholeMilliseconds
+            val progress = if (totalMs > 0L) {
+                (positionState.value.inWholeMilliseconds.toFloat() / totalMs.toFloat())
+                    .coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            if (progress > 0f) {
+                drawRect(
+                    color = activeColor,
+                    size = Size(width = size.width * progress, height = size.height)
+                )
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalSharedTransitionApi::class)

@@ -20,6 +20,7 @@ package org.spotube.spotube.modules.shell
 import org.koin.compose.koinInject
 import org.spotube.spotube.core.audioplayer.crossfade.NowPlayingDisplay
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
@@ -47,7 +48,6 @@ internal data class PlayerUiState(
     val artists: String = "No-op artists",
     val artistList: List<PlayerArtist> = emptyList(),
     val album: String = "",
-    val position: Duration = 0.milliseconds,
     val actualDuration: Duration = 0.milliseconds,
     val metadataDuration: Duration = 0.milliseconds,
     val playerState: PlayerState = PlayerState.IDLE,
@@ -62,13 +62,6 @@ internal data class PlayerUiState(
         get() = if (actualDuration.inWholeMilliseconds > 0L) actualDuration else metadataDuration
     val seekDuration: Duration
         get() = if (actualDuration.inWholeMilliseconds > 0L) actualDuration else Duration.ZERO
-    val progress: Float
-        get() = if (seekDuration.inWholeMilliseconds > 0L) {
-            (position.inWholeMilliseconds.toFloat() / seekDuration.inWholeMilliseconds.toFloat())
-                .coerceIn(0f, 1f)
-        } else {
-            0f
-        }
 
     fun toDebugString(): String {
         return """PlayerUiState(
@@ -76,7 +69,7 @@ internal data class PlayerUiState(
             currentQueueEntry=${currentQueueEntry?.displayTitle()},
             title='$title', artists='$artists',
             album='$album', coverModel=${coverModel?.let { it::class.simpleName }},
-            position=$position, actualDuration=$actualDuration, metadataDuration=$metadataDuration,
+            actualDuration=$actualDuration, metadataDuration=$metadataDuration,
             playerState=$playerState, loopState=$loopState, isShuffling=$isShuffling, volume=$volume
           )
            """.trimIndent()
@@ -93,7 +86,6 @@ internal fun rememberPlayerUiState(
     // Track and progress as shown: a crossfade keeps the outgoing track up until its midpoint.
     val currentQueueEntry by nowPlaying.entry.collectAsState()
     val playerState by audioPlayer.playerStateFlow.collectAsState()
-    val position by nowPlaying.position.collectAsState()
     val duration by nowPlaying.duration.collectAsState()
     val loopState by audioPlayer.loopStateFlow.collectAsState()
     val isShuffling by audioPlayer.shuffleModeFlow.collectAsState()
@@ -110,7 +102,6 @@ internal fun rememberPlayerUiState(
         artists = currentQueueEntry?.displayArtists().orEmpty().ifBlank { fallbackArtists },
         artistList = currentQueueEntry?.displayArtistList().orEmpty(),
         album = currentQueueEntry?.displayAlbum(unknownAlbum).orEmpty(),
-        position = position,
         actualDuration = duration,
         metadataDuration = metadataDuration,
         playerState = playerState,
@@ -123,6 +114,11 @@ internal fun rememberPlayerUiState(
 //    logger.d { state.toDebugString() }
     return state
 }
+
+@Composable
+internal fun rememberPlaybackPositionState(
+    nowPlaying: NowPlayingDisplay = koinInject()
+): State<Duration> = nowPlaying.position.collectAsState()
 
 private fun QueueEntry.displayTitle(): String {
     return when (this) {

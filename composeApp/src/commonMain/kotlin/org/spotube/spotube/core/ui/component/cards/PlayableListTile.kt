@@ -28,7 +28,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.composeunstyled.LocalTextStyle
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import org.spotube.spotube.core.ui.component.LocalAnimatedVisibilityScope
 import org.spotube.spotube.core.ui.component.LocalSharedTransitionScope
 import org.spotube.spotube.core.ui.component.sharedElementOrNone
@@ -181,10 +181,11 @@ internal fun MediaArtwork(
         contentAlignment = Alignment.Center
     ) {
         if (artwork != null) artwork()
-        else if (model != null) AsyncImage(
-            model,
-            title,
-            Modifier.fillMaxSize(),
+        else if (model != null) SpotubeAsyncImage(
+            model = model,
+            contentDescription = title,
+            targetSize = 160.dp,
+            modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop
         )
         else AppIcon(

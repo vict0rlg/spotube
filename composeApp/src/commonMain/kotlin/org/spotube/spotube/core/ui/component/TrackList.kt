@@ -548,19 +548,19 @@ fun TrackList(
                 state = listState,
                 contentPadding = listContentPadding) {
                 if (headerContent != null) {
-                    item {
+                    item(contentType = "header") {
                         Box(Modifier.padding(bottom = 2.dp)) { headerContent() }
                     }
                 }
                 if (!simplified) {
-                    item { Box(Modifier.padding(bottom = 2.dp)) { filterSortRow() } }
+                    item(contentType = "filter") { Box(Modifier.padding(bottom = 2.dp)) { filterSortRow() } }
                 }
-                item(key = TrackCardTopKey) {
+                item(key = TrackCardTopKey, contentType = "spacer") {
                     Spacer(Modifier.fillMaxWidth().height(cardLook.outerPadding + cardLook.innerPadding))
                 }
                 // Plugin ids can repeat (the same track twice in a playlist).
                 val rowKeys = uniqueLazyKeys(visibleTracks) { it.id }
-                items(visibleTracks.size, key = { TrackCardRowKeyPrefix + rowKeys[it] }) { displayedIndex ->
+                items(visibleTracks.size, key = { TrackCardRowKeyPrefix + rowKeys[it] }, contentType = { "track" }) { displayedIndex ->
                     Column(Modifier.fillMaxWidth()) {
                         if (displayedIndex > 0) {
                             MillenniumSeparator()
@@ -568,14 +568,14 @@ fun TrackList(
                         trackRow(displayedIndex, visibleTracks[displayedIndex])
                     }
                 }
-                item(key = TrackCardFooterKey) {
+                item(key = TrackCardFooterKey, contentType = "footer") {
                     Column(Modifier.fillMaxWidth()) { trackCardFooter() }
                 }
-                item(key = TrackCardBottomKey) {
+                item(key = TrackCardBottomKey, contentType = "spacer") {
                     Spacer(Modifier.fillMaxWidth().height(cardLook.innerPadding + cardLook.outerPadding))
                 }
                 if (footerContent != null) {
-                    item {
+                    item(contentType = "footer") {
                         Box(Modifier.padding(top = 2.dp)) { footerContent() }
                     }
                 }

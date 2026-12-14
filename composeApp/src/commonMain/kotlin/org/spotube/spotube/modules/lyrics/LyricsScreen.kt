@@ -40,7 +40,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import org.spotube.millennium.theme.millenniumSurface
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -213,9 +213,10 @@ private fun CoverArt(url: String, size: Dp, radius: Dp, elevation: Dp, modifier:
                 shadowElevation = elevation
             )
     ) {
-        AsyncImage(
+        SpotubeAsyncImage(
             model = url.takeIf { it.isNotBlank() },
             contentDescription = null,
+            targetSize = 360.dp,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop
         )

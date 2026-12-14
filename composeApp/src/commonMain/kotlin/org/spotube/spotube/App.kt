@@ -33,8 +33,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.ui.NavDisplay
+import coil3.ImageLoader
+import coil3.compose.setSingletonImageLoaderFactory
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
+import coil3.size.Precision
+import okio.Path.Companion.toPath
 import org.spotube.spotube.core.DebugConfig
 import org.spotube.spotube.core.i18n.AppLocaleProvider
+import org.spotube.spotube.core.paths.Paths
 import org.spotube.spotube.core.navigation.Navigator
 import org.spotube.spotube.core.navigation.Routes
 import org.spotube.spotube.core.navigation.TOP_LEVEL_ROUTES
@@ -161,6 +168,24 @@ val bottombarTabs = tabs + listOf(
 fun App(
     content: @Composable () -> Unit = {}
 ) {
+    val paths: Paths = koinInject()
+    setSingletonImageLoaderFactory { context ->
+        ImageLoader.Builder(context)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.20)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory((paths.getApplicationCacheDirPath() + "/image_cache").toPath())
+                    .maxSizeBytes(150L * 1024 * 1024)
+                    .build()
+            }
+            .precision(Precision.INEXACT)
+            .build()
+    }
+
     val settingsRepository: SettingsRepository = koinInject<SettingsRepository>()
     val userSettings by settingsRepository.userSettings.collectAsStateWithLifecycle(initialValue = UserSettings())
     // The theme is compiled once per selection by ThemeRuntime; composition only reads the result.

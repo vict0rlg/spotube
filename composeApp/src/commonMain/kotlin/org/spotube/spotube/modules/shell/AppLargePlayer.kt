@@ -37,9 +37,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,10 +52,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import com.composeunstyled.AnchorAlignment
 import com.composeunstyled.AnchorSide
 import com.composeunstyled.Text
@@ -67,6 +70,7 @@ import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
 import org.spotube.spotube.core.audioplayer.AudioPlayerQueue
 import org.spotube.spotube.core.audioplayer.LoopState
 import org.spotube.spotube.core.audioplayer.QueueEntry
+import org.spotube.spotube.core.audioplayer.crossfade.NowPlayingDisplay
 import org.spotube.spotube.core.jam.JamRole
 import org.spotube.spotube.core.jam.JamRoomService
 import org.spotube.spotube.core.navigation.NavigationCommands
@@ -114,7 +118,9 @@ import spotube.composeapp.generated.resources.player_go_to_album
 import spotube.composeapp.generated.resources.player_sleep_timer
 import spotube.composeapp.generated.resources.player_equalizer
 import spotube.composeapp.generated.resources.player_track_details
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import spotube.composeapp.generated.resources.player_alternative_source_content_description
 import spotube.composeapp.generated.resources.player_disable_shuffle_content_description
 import spotube.composeapp.generated.resources.player_download
@@ -170,19 +176,11 @@ fun AppLargePlayer(
     val currentTrack = (currentEntry as? QueueEntry.StreamingTrack)?.track
     val playerOptionsUiState by playerOptionsViewModel.uiState.collectAsStateWithLifecycle()
     val navigationCommands: NavigationCommands = koinInject()
-    var isSeeking by remember { mutableStateOf(false) }
-    var seekProgress by remember { mutableFloatStateOf(playerUiState.progress) }
     var skipJob by remember { mutableStateOf<Job?>(null) }
     var lastNonZeroVolume by remember { mutableFloatStateOf(if (playerUiState.volume > 0f) playerUiState.volume else 0.6f) }
     val coverModel = playerUiState.coverModel
 
     PlayerOptionDialogs(viewModel = playerOptionsViewModel)
-
-    LaunchedEffect(playerUiState.progress, isSeeking) {
-        if (!isSeeking) {
-            seekProgress = playerUiState.progress
-        }
-    }
 
     LaunchedEffect(playerUiState.volume) {
         if (playerUiState.volume > 0f) {
@@ -220,19 +218,6 @@ fun AppLargePlayer(
     fun onLoopToggle() {
         if (isJamGuest) return
         scope.launch { audioPlayer.loop(playerUiState.loopState.next()) }
-    }
-
-    fun onSeekFinished() {
-        val durationMillis = playerUiState.seekDuration.inWholeMilliseconds
-        if (durationMillis <= 0L) return
-        scope.launch {
-            audioPlayer.seekTo(
-                (durationMillis * seekProgress.coerceIn(
-                    0f,
-                    1f
-                )).toLong().milliseconds
-            )
-        }
     }
 
     // A translucent tint (not near-opaque) so the blurred art behind still reads through, and
@@ -279,9 +264,10 @@ fun AppLargePlayer(
                             .clip(art.shape)
                             .background(art.background)
                     ) {
-                        AsyncImage(
+                        SpotubeAsyncImage(
                             model = coverModel,
                             contentDescription = playerUiState.title,
+                            targetSize = 64.dp,
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Crop
                         )
@@ -317,34 +303,12 @@ fun AppLargePlayer(
                     modifier = Modifier.weight(1.1f),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    MillenniumSlider(
-                        value = seekProgress,
-                        onValueChange = {
-                            seekProgress = it
-                            isSeeking = true
-                        },
-                        onValueChangeFinished = {
-                            isSeeking = false
-                            onSeekFinished()
-                        },
-                        enabled = playerUiState.seekDuration.inWholeMilliseconds > 0L,
-                        label = stringResource(Res.string.player_seek_label),
-                        modifier = Modifier.fillMaxWidth()
+                    PlayerProgressSection(
+                        seekDuration = playerUiState.seekDuration,
+                        displayDuration = playerUiState.displayDuration,
+                        timeStyle = transport.timeStyle,
+                        onSeek = { target -> scope.launch { audioPlayer.seekTo(target) } }
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatPlayerTime(playerUiState.position),
-                            style = transport.timeStyle
-                        )
-                        Text(
-                            text = formatPlayerTime(playerUiState.displayDuration),
-                            style = transport.timeStyle
-                        )
-                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -538,4 +502,66 @@ fun AppLargePlayer(
         }
     }
 
+}
+
+@Composable
+internal fun PlayerProgressSection(
+    seekDuration: Duration,
+    displayDuration: Duration,
+    timeStyle: TextStyle,
+    timePadding: PaddingValues = PaddingValues(0.dp),
+    onSeek: (Duration) -> Unit,
+    nowPlaying: NowPlayingDisplay = koinInject()
+) {
+    val positionState = rememberPlaybackPositionState(nowPlaying)
+    var isSeeking by remember { mutableStateOf(false) }
+    var seekProgress by remember { mutableFloatStateOf(0f) }
+    val currentProgress by remember(seekDuration) {
+        derivedStateOf {
+            val totalMs = seekDuration.inWholeMilliseconds
+            if (totalMs > 0L) {
+                (positionState.value.inWholeMilliseconds.toFloat() / totalMs.toFloat())
+                    .coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+        }
+    }
+    val positionSeconds by remember {
+        derivedStateOf { positionState.value.inWholeSeconds }
+    }
+
+    MillenniumSlider(
+        value = if (isSeeking) seekProgress else currentProgress,
+        onValueChange = {
+            seekProgress = it
+            isSeeking = true
+        },
+        onValueChangeFinished = {
+            isSeeking = false
+            val durationMillis = seekDuration.inWholeMilliseconds
+            if (durationMillis > 0L) {
+                onSeek((durationMillis * seekProgress.coerceIn(0f, 1f)).toLong().milliseconds)
+            }
+        },
+        enabled = seekDuration.inWholeMilliseconds > 0L,
+        label = stringResource(Res.string.player_seek_label),
+        modifier = Modifier.fillMaxWidth()
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(timePadding),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = formatPlayerTime(positionSeconds.seconds),
+            style = timeStyle
+        )
+        Text(
+            text = formatPlayerTime(displayDuration),
+            style = timeStyle
+        )
+    }
 }

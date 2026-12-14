@@ -87,7 +87,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
 import org.spotube.spotube.core.audioplayer.AudioPlayerQueue
 import com.composeunstyled.AnchorAlignment
@@ -232,8 +232,6 @@ fun AppExpandedPlayer(
     val albumArtModifier =
         rememberSharedAlbumArtModifier(sharedTransitionScope, animatedVisibilityScope)
     val coverModel = playerUiState.coverModel
-    var isSeeking by remember { mutableStateOf(false) }
-    var seekProgress by remember { mutableFloatStateOf(playerUiState.progress) }
     var skipJob by remember { mutableStateOf<Job?>(null) }
     val moreOptionsSheetState = rememberModalBottomSheetState(
         initialDetent = SheetDetent.Hidden,
@@ -256,12 +254,6 @@ fun AppExpandedPlayer(
     }
 
     PlayerOptionDialogs(viewModel = playerOptionsViewModel)
-
-    LaunchedEffect(playerUiState.progress, isSeeking) {
-        if (!isSeeking) {
-            seekProgress = playerUiState.progress
-        }
-    }
 
     fun onPlayPause() {
         scope.launch {
@@ -293,19 +285,6 @@ fun AppExpandedPlayer(
     fun onLoopToggle() {
         if (isJamGuest) return
         scope.launch { audioPlayer.loop(playerUiState.loopState.next()) }
-    }
-
-    fun onSeekFinished() {
-        val durationMillis = playerUiState.seekDuration.inWholeMilliseconds
-        if (durationMillis <= 0L) return
-        scope.launch {
-            audioPlayer.seekTo(
-                (durationMillis * seekProgress.coerceIn(
-                    0f,
-                    1f
-                )).toLong().milliseconds
-            )
-        }
     }
 
     LaunchedEffect(moreOptionsSheetState.bottomSheetState.currentDetent) {
@@ -514,9 +493,10 @@ fun AppExpandedPlayer(
                         .clip(art.shape)
                         .background(art.background)
                 ) {
-                    AsyncImage(
+                    SpotubeAsyncImage(
                         model = coverModel,
                         contentDescription = playerUiState.title,
+                        targetSize = 360.dp,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
@@ -566,36 +546,13 @@ fun AppExpandedPlayer(
             }
 
             Column(modifier = Modifier.padding(transport.seekPadding)) {
-                MillenniumSlider(
-                    value = seekProgress,
-                    onValueChange = {
-                        seekProgress = it
-                        isSeeking = true
-                    },
-                    onValueChangeFinished = {
-                        isSeeking = false
-                        onSeekFinished()
-                    },
-                    enabled = playerUiState.seekDuration.inWholeMilliseconds > 0L,
-                    label = stringResource(Res.string.player_seek_label),
-                    modifier = Modifier.fillMaxWidth()
+                PlayerProgressSection(
+                    seekDuration = playerUiState.seekDuration,
+                    displayDuration = playerUiState.displayDuration,
+                    timeStyle = transport.timeStyle,
+                    timePadding = transport.timePadding,
+                    onSeek = { target -> scope.launch { audioPlayer.seekTo(target) } }
                 )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(transport.timePadding),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = formatPlayerTime(playerUiState.position),
-                        style = transport.timeStyle
-                    )
-                    Text(
-                        text = formatPlayerTime(playerUiState.displayDuration),
-                        style = transport.timeStyle
-                    )
-                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

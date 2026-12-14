@@ -129,7 +129,7 @@ fun LocalCollectionScreen(
             state = listState,
             contentPadding = PaddingValues(bottom = LocalAppShellBottomInset.current + 16.dp)
         ) {
-            item(key = "local_collection_header") {
+            item(key = "local_collection_header", contentType = "header") {
                 Box(Modifier.fillMaxWidth()) {
                     CollectionDetails(
                         title = title, description = description,
@@ -145,12 +145,12 @@ fun LocalCollectionScreen(
                 }
             }
             if (tracks.isEmpty()) {
-                if (emptyContent != null) item(key = "local_collection_empty") {
+                if (emptyContent != null) item(key = "local_collection_empty", contentType = "empty") {
                     Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { emptyContent() }
                 }
             } else {
-                item(key = LocalTrackCardTop) { Box(Modifier.fillMaxWidth().height(8.dp)) }
-                itemsIndexed(tracks, key = { _, track -> LocalTrackCardPrefix + track.path }) { index, track ->
+                item(key = LocalTrackCardTop, contentType = "spacer") { Box(Modifier.fillMaxWidth().height(8.dp)) }
+                itemsIndexed(tracks, key = { _, track -> LocalTrackCardPrefix + track.path }, contentType = { _, _ -> "track" }) { index, track ->
                     Box(Modifier.fillMaxWidth()) {
                         Column {
                             if (index > 0) MillenniumSeparator()
@@ -158,9 +158,9 @@ fun LocalCollectionScreen(
                         }
                     }
                 }
-                item(key = LocalTrackCardBottom) { Box(Modifier.fillMaxWidth().height(8.dp)) }
+                item(key = LocalTrackCardBottom, contentType = "spacer") { Box(Modifier.fillMaxWidth().height(8.dp)) }
             }
-            if (footer != null) item(key = "local_collection_footer") {
+            if (footer != null) item(key = "local_collection_footer", contentType = "footer") {
                 Box(Modifier.fillMaxWidth().padding(vertical = 12.dp)) { footer() }
             }
         }

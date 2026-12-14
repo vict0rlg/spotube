@@ -57,7 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
-import coil3.compose.AsyncImage
+import org.spotube.spotube.core.ui.component.SpotubeAsyncImage
 import com.composeunstyled.Text
 import org.spotube.spotube.core.jam.JamParticipant
 import org.spotube.spotube.core.ui.component.AdaptiveDialogBottomSheet
@@ -530,9 +530,10 @@ private fun QueueItemRow(
                     contentAlignment = Alignment.Center
                 ) {
                     if (item.artwork != null) {
-                        AsyncImage(
+                        SpotubeAsyncImage(
                             model = item.artwork,
                             contentDescription = null,
+                            targetSize = 48.dp,
                             modifier = Modifier.fillMaxSize(),
                             contentScale = ContentScale.Crop
                         )
