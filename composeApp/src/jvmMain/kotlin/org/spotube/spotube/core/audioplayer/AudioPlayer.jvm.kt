@@ -159,14 +159,6 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             "--aout=any",
             "--no-osd",
             "--no-snapshot-preview",
-            "--audio-filter=compressor",
-            "--compressor-rms-peak=0.2",
-            "--compressor-attack=25.0",
-            "--compressor-release=250.0",
-            "--compressor-threshold=-16.0",
-            "--compressor-ratio=3.0",
-            "--compressor-knee=4.0",
-            "--compressor-makeup-gain=2.0",
             // VLC decodes this far ahead of the speakers, and the equalizer runs before that
             // buffer: the default 1000 ms made equalizer changes audibly late.
             "--network-caching=$VLC_CACHING_MS",
