@@ -35,6 +35,7 @@ import org.spotube.spotube.core.discovery.DeviceDiscoveryService
 import org.spotube.spotube.core.discord.DiscordRpcService
 import org.spotube.spotube.core.jam.JamRoomClient
 import org.spotube.spotube.core.jam.JamRoomService
+import org.spotube.spotube.core.lyrics.LyricsCacheRepository
 import org.spotube.spotube.core.navigation.navigationModule
 import org.spotube.spotube.core.remote.RemoteControlClient
 import org.spotube.spotube.core.remote.RemoteControlHandler
@@ -317,6 +318,7 @@ val sharedModules = module {
     }
 
     // Lyrics
+    single { LyricsCacheRepository(get(), get()) }
     viewModelOf(::LyricsViewModel)
 
     // Local playback proxy server
@@ -337,7 +339,7 @@ val sharedModules = module {
             matchedTracksRepository = get(),
             settingsRepository = get())
     }
-    single { org.spotube.spotube.core.server.StreamPrefetchService(get(), get(), get()) } withOptions {
+    single { org.spotube.spotube.core.server.StreamPrefetchService(get(), get(), get(), get()) } withOptions {
         createdAtStart()
     }
     singleOf(::CacheManager)

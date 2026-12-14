@@ -23,7 +23,9 @@ import org.spotube.plugin_interfaces.plugin_apis.lyrics.LyricsLine
 import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
 import org.spotube.spotube.core.audioplayer.AudioPlayerQueue
 import org.spotube.spotube.core.audioplayer.QueueEntry
-import org.spotube.spotube.modules.plugin.PluginManager
+import org.spotube.spotube.core.lyrics.LyricsCacheRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
@@ -54,7 +56,7 @@ data class LyricsUiState(
     val coverUrl: String = "")
 
 class LyricsViewModel(
-    private val pluginManager: PluginManager,
+    private val lyricsCacheRepository: LyricsCacheRepository,
     private val audioPlayer: AudioPlayerInterface,
     private val audioPlayerQueue: AudioPlayerQueue) : ViewModel() {
 
@@ -72,40 +74,46 @@ class LyricsViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LyricsUiState())
 
     private var currentTrackId: String? = null
+    private var loadJob: Job? = null
 
     fun setMode(mode: LyricType) {
         _uiState.update { it.copy(mode = mode) }
     }
 
     fun loadLyrics(forceReload: Boolean = false) {
-        viewModelScope.launch {
-            val entry = audioPlayerQueue.currentQueueEntryFlow.value ?: return@launch
-            val track = when (entry) {
-                is QueueEntry.StreamingTrack -> entry.track
-                is QueueEntry.LocalTrack -> return@launch
-            }
+        val entry = audioPlayerQueue.currentQueueEntryFlow.value ?: return
+        val track = when (entry) {
+            is QueueEntry.StreamingTrack -> entry.track
+            is QueueEntry.LocalTrack -> return
+        }
 
-            if (!forceReload && currentTrackId == track.id && _uiState.value.syncedLyrics != null) {
-                return@launch
-            }
+        if (!forceReload && currentTrackId == track.id && _uiState.value.syncedLyrics != null) {
+            return
+        }
 
-            currentTrackId = track.id
-            _uiState.update { it.copy(isLoading = true, error = null) }
+        val trackChanged = currentTrackId != track.id
+        currentTrackId = track.id
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    syncedLyrics = if (trackChanged) null else it.syncedLyrics,
+                    plainLyrics = if (trackChanged) null else it.plainLyrics,
+                    isLoading = true,
+                    error = null
+                )
+            }
             try {
-                pluginManager.selectedLyricsPlugin.value?.let { pluginService ->
-                    pluginService.use {
-                       val lyrics = lyricsAPI.getLyrics(track)
-
-                        _uiState.update {
-                            it.copy(
-                                syncedLyrics = lyrics?.syncedLyrics,
-                                plainLyrics = lyrics?.plainLyrics,
-                                isLoading = false)
-                        }
-                    }
-                } ?: run {
-                    _uiState.update { it.copy(isLoading = false) }
+                val lyrics = lyricsCacheRepository.getLyrics(track, forceRefresh = forceReload)
+                _uiState.update {
+                    it.copy(
+                        syncedLyrics = lyrics?.syncedLyrics,
+                        plainLyrics = lyrics?.plainLyrics,
+                        isLoading = false
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, error = e.message) }
             }

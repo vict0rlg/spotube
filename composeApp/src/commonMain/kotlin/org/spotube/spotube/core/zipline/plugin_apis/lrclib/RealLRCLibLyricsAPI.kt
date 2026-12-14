@@ -90,15 +90,30 @@ class RealLRCLibLyricsAPI : LyricsAPI, KoinComponent {
 
     override suspend fun getLyrics(track: MetadataTrack): LyricsResponse? {
         val response = getLRCLibLyrics(track) ?: return null
+        val synced = response.syncedLyrics
+            ?.lines()
+            ?.flatMap { line ->
+                val matches = LRC_TIMESTAMP_REGEX.findAll(line).toList()
+                if (matches.isEmpty()) return@flatMap emptyList()
+                val text = line.substring(matches.last().range.last + 1).trim()
+                matches.mapNotNull { match ->
+                    val minutes = match.groupValues[1].toLongOrNull() ?: return@mapNotNull null
+                    val seconds = match.groupValues[2].toLongOrNull() ?: return@mapNotNull null
+                    val subStr = match.groupValues[3]
+                    val subVal = subStr.toLongOrNull() ?: return@mapNotNull null
+                    val millis = if (subStr.length == 2) subVal * 10 else subVal
+                    val timeMs = minutes * 60_000L + seconds * 1_000L + millis
+                    LyricsLine(time = timeMs, text = text)
+                }
+            }
+            ?.sortedBy { it.time }
         return LyricsResponse(
-            syncedLyrics = response.syncedLyrics?.lines()?.mapNotNull { line ->
-                val match = Regex("\\[(\\d{2}):(\\d{2}\\.\\d{2})]").find(line) ?: return@mapNotNull null
-                val minutes = match.groupValues[1].toLongOrNull() ?: return@mapNotNull null
-                val seconds = match.groupValues[2].toDoubleOrNull() ?: return@mapNotNull null
-                val timeMs = (minutes * 60 * 1000 + (seconds * 1000)).toLong()
-                val text = line.substring(match.range.last + 1).trim()
-                LyricsLine(time = timeMs, text = text)
-            },
-            plainLyrics = response.plainLyrics)
+            syncedLyrics = synced,
+            plainLyrics = response.plainLyrics
+        )
+    }
+
+    private companion object {
+        val LRC_TIMESTAMP_REGEX = Regex("\\[(\\d{2,3}):(\\d{2})\\.(\\d{2,3})]")
     }
 }

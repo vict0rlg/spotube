@@ -33,6 +33,7 @@ import org.spotube.spotube.core.audioplayer.AudioPlayerQueue
 import org.spotube.spotube.core.audioplayer.LoopState
 import org.spotube.spotube.core.audioplayer.QueueEntry
 import org.spotube.spotube.core.di.injectLogger
+import org.spotube.spotube.core.lyrics.LyricsCacheRepository
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -43,6 +44,7 @@ class StreamPrefetchService(
     private val audioPlayer: AudioPlayerInterface,
     private val audioPlayerQueue: AudioPlayerQueue,
     private val streamingUrlRepository: StreamingUrlRepository,
+    private val lyricsCacheRepository: LyricsCacheRepository,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) : KoinComponent {
     private val logger by injectLogger<StreamPrefetchService>()
@@ -54,15 +56,25 @@ class StreamPrefetchService(
                 audioPlayerQueue.currentQueueEntryFlow,
                 audioPlayer.loopStateFlow,
             ) { queue, current, loop ->
-                upcomingStreamingTracks(queue, current, loop)
+                val currentStreaming = current as? QueueEntry.StreamingTrack
+                currentStreaming to upcomingStreamingTracks(queue, current, loop)
             }
                 .distinctUntilChanged { old, new ->
-                    old.map { it.track.id } == new.map { it.track.id }
+                    old.first?.track?.id == new.first?.track?.id &&
+                        old.second.map { it.track.id } == new.second.map { it.track.id }
                 }
-                .collectLatest { upcoming ->
-                    if (upcoming.isEmpty()) return@collectLatest
+                .collectLatest { (currentStreaming, upcoming) ->
+                    if (currentStreaming == null && upcoming.isEmpty()) return@collectLatest
                     delay(PREFETCH_DEBOUNCE)
+                    if (currentStreaming != null) {
+                        scope.launch {
+                            lyricsCacheRepository.prefetchLyrics(currentStreaming.track)
+                        }
+                    }
                     for (entry in upcoming) {
+                        scope.launch {
+                            lyricsCacheRepository.prefetchLyrics(entry.track)
+                        }
                         try {
                             streamingUrlRepository.resolveStreamInfo(entry.track)
                         } catch (e: CancellationException) {
