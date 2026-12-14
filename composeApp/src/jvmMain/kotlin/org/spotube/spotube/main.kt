@@ -53,6 +53,7 @@ import org.koin.core.component.get
 import org.spotube.spotube.core.appimage.AppImageEnvironment
 import org.spotube.spotube.core.di.initKoin
 import org.spotube.spotube.core.i18n.AppLocaleProvider
+import org.spotube.spotube.core.mediacontrol.SystemMediaControlService
 import org.spotube.spotube.core.newpipe.NewPipeDownloader
 import org.spotube.spotube.core.paths.Paths
 import org.spotube.spotube.core.systemtray.SystemTray
@@ -72,6 +73,7 @@ object KoinPathsProvider : KoinComponent {
 
 private object KoinServicesProvider : KoinComponent {
     val systemTrayService: SystemTrayService get() = get()
+    val systemMediaControlService: SystemMediaControlService get() = get()
     val settingsProvider: SettingsProvider get() = get()
     val windowStateRepository: WindowStateRepository get() = get()
 }
@@ -192,18 +194,34 @@ fun main(args: Array<String>) {
         val minimizeToTray = settings?.minimizeToTray ?: false
 
         val trayService = KoinServicesProvider.systemTrayService
+        val mediaControlService = KoinServicesProvider.systemMediaControlService
 
         var isWindowVisible by remember { mutableStateOf(true) }
 
-        val onToggleWindowVisibility = { isWindowVisible = !isWindowVisible }
+        val showAndFocusWindow = {
+            isWindowVisible = true
+            windowState.isMinimized = false
+        }
+        val hideToTray = {
+            isWindowVisible = false
+        }
+        val onToggleWindowVisibility = {
+            if (!isWindowVisible || windowState.isMinimized) {
+                showAndFocusWindow()
+            } else {
+                hideToTray()
+            }
+        }
         val onExit = {
             persistWindowStateBlocking()
+            mediaControlService.close()
             trayService.close()
             appScope.cancel()
             exitApplication()
         }
 
-        trayService.setCallbacks(onToggleWindowVisibility)
+        trayService.setCallbacks(onToggleWindowVisibility, hideToTray)
+        mediaControlService.setCallbacks(onRaise = showAndFocusWindow, onQuit = onExit)
 
         if (minimizeToTray) {
             // The tray lives outside App(), so it needs its own provider to follow the app language.
@@ -220,12 +238,9 @@ fun main(args: Array<String>) {
             state = windowState,
             onCloseRequest = {
                 if (minimizeToTray && !isQuitting) {
-                    isWindowVisible = false
+                    hideToTray()
                 } else {
-                    persistWindowStateBlocking()
-                    trayService.close()
-                    appScope.cancel()
-                    exitApplication()
+                    onExit()
                 }
             },
             title = "Spotube",

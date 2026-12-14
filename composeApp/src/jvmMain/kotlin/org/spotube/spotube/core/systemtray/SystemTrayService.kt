@@ -26,6 +26,7 @@ import org.spotube.spotube.core.audioplayer.QueueEntry
 import org.spotube.spotube.modules.saved_tracks.SavedTracksRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.SharingStarted
@@ -49,8 +50,11 @@ class SystemTrayService(
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     private val volumeStep = 0.05f
+    private var lastNonZeroVolume = 1f
+    private var skipJob: Job? = null
 
     private var onToggleWindowVisibility: () -> Unit = {}
+    private var onHideWindow: () -> Unit = {}
 
     val state: StateFlow<TrayState> =
         combine(
@@ -71,11 +75,15 @@ class SystemTrayService(
                 savedTrackIds = @Suppress("UNCHECKED_CAST") (values[6] as Set<String>))
         }.stateIn(scope, SharingStarted.Eagerly, TrayState.Initial)
 
-    fun setCallbacks(onToggleWindowVisibility: () -> Unit) {
+    fun setCallbacks(
+        onToggleWindowVisibility: () -> Unit,
+        onHideWindow: () -> Unit = {},
+    ) {
         this.onToggleWindowVisibility = onToggleWindowVisibility
+        this.onHideWindow = onHideWindow
     }
 
-    fun hideWindow() = onToggleWindowVisibility()
+    fun hideWindow() = onHideWindow()
 
     fun togglePlayPause() {
         scope.launch {
@@ -84,11 +92,13 @@ class SystemTrayService(
     }
 
     fun skipToNext() {
-        scope.launch { audioPlayer.skipToNext() }
+        skipJob?.cancel()
+        skipJob = scope.launch { audioPlayer.skipToNext() }
     }
 
     fun skipToPrevious() {
-        scope.launch { audioPlayer.skipToPrevious() }
+        skipJob?.cancel()
+        skipJob = scope.launch { audioPlayer.skipToPrevious() }
     }
 
     fun setShuffle(enabled: Boolean) {
@@ -108,7 +118,15 @@ class SystemTrayService(
     }
 
     fun toggleMute() {
-        scope.launch { audioPlayer.setVolume(if (state.value.volume <= 0f) 0.5f else 0f) }
+        scope.launch {
+            val current = state.value.volume
+            if (current <= 0f) {
+                audioPlayer.setVolume(lastNonZeroVolume.coerceIn(0.05f, 1f))
+            } else {
+                lastNonZeroVolume = current
+                audioPlayer.setVolume(0f)
+            }
+        }
     }
 
     fun toggleLike() {

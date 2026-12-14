@@ -105,9 +105,18 @@ fun NucleusApplicationScope.SystemTray(
             checked = state.shuffleEnabled,
             onCheckedChange = trayService::setShuffle)
         SubMenu(label = loopLabel) {
-            Item(label = loopOffLabel) { trayService.setLoop(LoopState.NONE) }
-            Item(label = loopOneLabel) { trayService.setLoop(LoopState.ONE) }
-            Item(label = loopAllLabel) { trayService.setLoop(LoopState.ALL) }
+            CheckableItem(
+                label = loopOffLabel,
+                checked = state.loopState == LoopState.NONE,
+                onCheckedChange = { if (it) trayService.setLoop(LoopState.NONE) })
+            CheckableItem(
+                label = loopOneLabel,
+                checked = state.loopState == LoopState.ONE,
+                onCheckedChange = { if (it) trayService.setLoop(LoopState.ONE) })
+            CheckableItem(
+                label = loopAllLabel,
+                checked = state.loopState == LoopState.ALL,
+                onCheckedChange = { if (it) trayService.setLoop(LoopState.ALL) })
         }
         Divider()
 
@@ -121,8 +130,8 @@ fun NucleusApplicationScope.SystemTray(
             Item(label = if (state.isCurrentTrackLiked) unlikeTrackLabel else likeTrackLabel) {
                 trayService.toggleLike()
             }
+            Divider()
         }
-        Divider()
 
         Item(label = exitLabel) { onExit() }
     }

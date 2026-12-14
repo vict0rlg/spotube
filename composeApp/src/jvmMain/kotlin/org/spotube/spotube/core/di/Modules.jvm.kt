@@ -40,5 +40,5 @@ actual val platformModules = module {
     single<LocalMediaDiscoveryService> { JvmLocalMediaDiscoveryService() }
     single<ShareService> { JvmShareService() }
     single { SystemTrayService(get(), get(), get()) }
-    single { SystemMediaControlService(get()) } withOptions { createdAtStart() }
+    single { SystemMediaControlService(get(), get(), get()) } withOptions { createdAtStart() }
 }
