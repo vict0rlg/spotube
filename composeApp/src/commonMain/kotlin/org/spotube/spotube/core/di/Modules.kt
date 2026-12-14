@@ -337,6 +337,9 @@ val sharedModules = module {
             matchedTracksRepository = get(),
             settingsRepository = get())
     }
+    single { org.spotube.spotube.core.server.StreamPrefetchService(get(), get(), get()) } withOptions {
+        createdAtStart()
+    }
     singleOf(::CacheManager)
     singleOf(::AlternativeTracksRepository)
     singleOf(::LocalServer) withOptions {

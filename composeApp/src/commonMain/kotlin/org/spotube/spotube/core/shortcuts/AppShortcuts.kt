@@ -30,6 +30,7 @@ import androidx.compose.ui.input.key.utf16CodePoint
 import co.touchlab.kermit.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
@@ -129,6 +130,8 @@ class AppShortcuts(
         return true
     }
 
+    private var skipJob: Job? = null
+
     fun perform(action: ShortcutAction) {
         val isJamGuest = jamRoomService.role.value == JamRole.Guest
         when (action) {
@@ -139,8 +142,14 @@ class AppShortcuts(
                     audioPlayer.play()
                 }
             }
-            ShortcutAction.Next -> if (!isJamGuest) scope.launch { audioPlayer.skipToNext() }
-            ShortcutAction.Previous -> if (!isJamGuest) scope.launch { audioPlayer.skipToPrevious() }
+            ShortcutAction.Next -> if (!isJamGuest) {
+                skipJob?.cancel()
+                skipJob = scope.launch { audioPlayer.skipToNext() }
+            }
+            ShortcutAction.Previous -> if (!isJamGuest) {
+                skipJob?.cancel()
+                skipJob = scope.launch { audioPlayer.skipToPrevious() }
+            }
             ShortcutAction.SeekForward -> if (!isJamGuest) seekBy(SEEK_FRACTION)
             ShortcutAction.SeekBackward -> if (!isJamGuest) seekBy(-SEEK_FRACTION)
             ShortcutAction.VolumeUp -> scope.launch {

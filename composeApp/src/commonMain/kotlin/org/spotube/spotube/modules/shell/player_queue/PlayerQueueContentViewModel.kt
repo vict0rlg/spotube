@@ -38,6 +38,7 @@ import org.spotube.spotube.modules.library.playlist.PlaylistFormController
 import org.spotube.spotube.modules.library.playlist.PlaylistFormData
 import org.spotube.spotube.modules.library.playlist.PlaylistFormSource
 import org.spotube.spotube.modules.library.playlist.PlaylistFormUiState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -99,6 +100,7 @@ class PlayerQueueContentViewModel(
     val saveQueueFormState: StateFlow<PlaylistFormUiState> = playlistFormController.uiState
     private var moveFromOriginal: Int? = null
     private var moveToDisplay: Int? = null
+    private var jumpJob: Job? = null
 
     val isQueueVisible: StateFlow<Boolean> = queueVisibilityFlow.asStateFlow()
 
@@ -233,7 +235,8 @@ class PlayerQueueContentViewModel(
 
     fun playQueueItem(index: Int) {
         if (index < 0 || queueContentUiState.value.isReadOnly) return
-        viewModelScope.launch {
+        jumpJob?.cancel()
+        jumpJob = viewModelScope.launch {
             audioPlayerQueue.jumpTo(index)
         }
     }

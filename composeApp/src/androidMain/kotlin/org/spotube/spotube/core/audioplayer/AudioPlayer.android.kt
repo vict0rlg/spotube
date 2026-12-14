@@ -526,6 +526,13 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         autoPlay: Boolean,
         startPosition: Int
     ) {
+        val exoItems = if (playlist.isEmpty()) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                playlist.map { it.toExoMediaItem() }
+            }
+        }
         withContext(Dispatchers.Main) {
             currentPlaylist.clear()
             currentPlaylist.addAll(playlist)
@@ -547,7 +554,6 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
                 return@withContext
             }
 
-            val exoItems = playlist.map { it.toExoMediaItem() }
             val safeIndex = startPosition.coerceIn(0, exoItems.lastIndex)
 
             exoPlayer.setMediaItems(exoItems, safeIndex, 0L)

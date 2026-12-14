@@ -21,10 +21,12 @@ import org.spotube.spotube.core.di.injectLogger
 import org.spotube.spotube.core.generated.VLCBundleLoaderGenerated
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,12 +61,14 @@ import org.spotube.spotube.core.audioplayer.crossfade.CrossfadeSupport
 import org.spotube.spotube.core.audioplayer.crossfade.libVlcVolumeFor
 import org.spotube.spotube.core.audioplayer.crossfade.CrossfadeTailPlayer
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface, KoinComponent {
     actual val context: Any = context
 
     private val logger by injectLogger<AudioPlayer>()
     private val lock = ReentrantLock()
+    private val vlcDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var mediaPlayerFactory: MediaPlayerFactory
@@ -107,6 +111,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     private var currentIndex = -1
     private var pendingNextIndex: Int? = null
     private var shuffleEnabled = false
+    @Volatile
     private var disposed = false
     private var hasStartedPlayback = false
     private var positionPollingJob: Job? = null
@@ -302,9 +307,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         startOutputPolling()
     }
 
-    actual override suspend fun play() {
+    actual override suspend fun play(): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || currentPlaylist.isEmpty()) return
+            if (disposed || currentPlaylist.isEmpty()) return@withContext
             if (currentIndex !in currentPlaylist.indices) {
                 currentIndex = 0
             }
@@ -317,25 +322,25 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun pause() {
+    actual override suspend fun pause(): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             mediaListPlayer.controls().pause()
         }
     }
 
-    actual override suspend fun stop() {
+    actual override suspend fun stop(): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             mediaListPlayer.controls().stop()
             hasStartedPlayback = false
             _position.tryEmit(Duration.ZERO)
         }
     }
 
-    actual override suspend fun seekTo(position: Duration) {
+    actual override suspend fun seekTo(position: Duration): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             val maxMs = _duration.value.inWholeMilliseconds
             val targetMs = if (maxMs > 0) {
                 position.inWholeMilliseconds.coerceIn(0, maxMs)
@@ -351,9 +356,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun loop(state: LoopState) {
+    actual override suspend fun loop(state: LoopState): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             val vlcMode = when (state) {
                 LoopState.NONE -> PlaybackMode.DEFAULT
                 LoopState.ONE -> PlaybackMode.REPEAT
@@ -364,9 +369,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun shuffle(enabled: Boolean) {
+    actual override suspend fun shuffle(enabled: Boolean): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || currentPlaylist.isEmpty() || shuffleEnabled == enabled) return
+            if (disposed || currentPlaylist.isEmpty() || shuffleEnabled == enabled) return@withContext
 
             val currentItem = _currentMediaItem.value
 
@@ -404,9 +409,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         playlist: List<MediaItem>,
         autoPlay: Boolean,
         startPosition: Int
-    ) {
+    ): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
 
             originalPlaylist.clear()
             originalPlaylist.addAll(playlist)
@@ -425,7 +430,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
                 _duration.tryEmit(Duration.ZERO)
                 _position.tryEmit(Duration.ZERO)
                 _bufferingPosition.tryEmit(Duration.ZERO)
-                return
+                return@withContext
             }
 
             val normalizedStartPosition = startPosition.coerceIn(0, currentPlaylist.lastIndex)
@@ -442,9 +447,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun addMediaItem(mediaItem: MediaItem) {
+    actual override suspend fun addMediaItem(mediaItem: MediaItem): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             originalPlaylist.add(mediaItem)
             currentPlaylist.add(mediaItem)
             mediaList.media().add(mediaItem.toMrl())
@@ -456,9 +461,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun insertMediaItemAtNextIndex(mediaItem: MediaItem) {
+    actual override suspend fun insertMediaItemAtNextIndex(mediaItem: MediaItem): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             val insertIndex = if (currentIndex >= 0) currentIndex + 1 else 0
             originalPlaylist.add(insertIndex, mediaItem)
             currentPlaylist.add(insertIndex, mediaItem)
@@ -474,16 +479,16 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun removeMediaItem(mediaItem: MediaItem) {
+    actual override suspend fun removeMediaItem(mediaItem: MediaItem): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || currentPlaylist.isEmpty()) return
+            if (disposed || currentPlaylist.isEmpty()) return@withContext
 
             originalPlaylist.removeAll { it.url == mediaItem.url }
             val removalIndices = currentPlaylist.withIndex()
                 .filter { it.value.url == mediaItem.url }
                 .map { it.index }
 
-            if (removalIndices.isEmpty()) return
+            if (removalIndices.isEmpty()) return@withContext
 
             removalIndices.asReversed().forEach { index ->
                 mediaList.media().remove(index)
@@ -504,10 +509,10 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun moveMediaItem(fromIndex: Int, toIndex: Int) {
+    actual override suspend fun moveMediaItem(fromIndex: Int, toIndex: Int): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
-            if (fromIndex !in currentPlaylist.indices || toIndex !in currentPlaylist.indices || fromIndex == toIndex) return
+            if (disposed) return@withContext
+            if (fromIndex !in currentPlaylist.indices || toIndex !in currentPlaylist.indices || fromIndex == toIndex) return@withContext
 
             val item = currentPlaylist.removeAt(fromIndex)
             currentPlaylist.add(toIndex, item)
@@ -528,9 +533,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun skipToNext() {
+    actual override suspend fun skipToNext(): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || currentPlaylist.isEmpty()) return
+            if (disposed || currentPlaylist.isEmpty()) return@withContext
             val nextIndex = (currentIndex + 1).coerceAtMost(currentPlaylist.lastIndex)
             logger.d { "skipToNext: currentIndex=$currentIndex, targetIndex=$nextIndex" }
             currentIndex = nextIndex
@@ -541,9 +546,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun skipToPrevious() {
+    actual override suspend fun skipToPrevious(): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || currentPlaylist.isEmpty()) return
+            if (disposed || currentPlaylist.isEmpty()) return@withContext
             val prevIndex = (currentIndex - 1).coerceAtLeast(0)
             logger.d { "skipToPrevious: currentIndex=$currentIndex, targetIndex=$prevIndex" }
             currentIndex = prevIndex
@@ -554,9 +559,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun jumpTo(index: Int) {
+    actual override suspend fun jumpTo(index: Int): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || index !in currentPlaylist.indices) return
+            if (disposed || index !in currentPlaylist.indices) return@withContext
             currentIndex = index
             _currentMediaItem.tryEmit(currentPlaylist[index])
             pendingNextIndex = index
@@ -565,9 +570,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun setVolume(volume: Float) {
+    actual override suspend fun setVolume(volume: Float): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             val clamped = volume.coerceIn(0f, 1f)
             userVolume = clamped
             volumeReapplyCount.set(0)
@@ -576,9 +581,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun setPlaybackSpeed(speed: Float) {
+    actual override suspend fun setPlaybackSpeed(speed: Float): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed) return
+            if (disposed) return@withContext
             val clamped = speed.coerceIn(0.25f, 4f)
             val updated = mediaPlayer.controls().setRate(clamped)
             if (updated) {
@@ -589,13 +594,13 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
     }
 
-    actual override suspend fun setEqualizer(curve: EqualizerCurve?) {
+    actual override suspend fun setEqualizer(curve: EqualizerCurve?): Unit = withContext(vlcDispatcher) {
         lock.withLock {
-            if (disposed || curve == appliedEqualizer) return
+            if (disposed || curve == appliedEqualizer) return@withContext
             appliedEqualizer = curve
             if (curve == null) {
                 mediaPlayer.audio().setEqualizer(null)
-                return
+                return@withContext
             }
             // Filled in before it is attached: an attached vlcj Equalizer pushes every setter to
             // libVLC on its own, which would apply each change several times.
@@ -607,13 +612,15 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     actual override val crossfadeSupport: CrossfadeSupport? = object : CrossfadeSupport {
-        override suspend fun mainPosition(): Duration = lock.withLock {
-            if (disposed) Duration.ZERO else mediaPlayer.status().time().coerceAtLeast(0).milliseconds
+        override suspend fun mainPosition(): Duration = withContext(vlcDispatcher) {
+            lock.withLock {
+                if (disposed) Duration.ZERO else mediaPlayer.status().time().coerceAtLeast(0).milliseconds
+            }
         }
 
-        override suspend fun setMainFadeGain(gain: Float) {
+        override suspend fun setMainFadeGain(gain: Float): Unit = withContext(vlcDispatcher) {
             lock.withLock {
-                if (disposed) return
+                if (disposed) return@withContext
                 // Sent on every step, not only on change: each new track opens a new PulseAudio
                 // stream, which only gets libVLC's volume if one was set while no stream existed.
                 // Otherwise PulseAudio restores the last VLC stream volume (usually full) and the
@@ -624,8 +631,10 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             }
         }
 
-        override suspend fun newTailPlayer(): CrossfadeTailPlayer = lock.withLock {
-            VlcTailPlayer(appliedEqualizer, _playbackSpeed.value, trackGain)
+        override suspend fun newTailPlayer(): CrossfadeTailPlayer = withContext(vlcDispatcher) {
+            lock.withLock {
+                VlcTailPlayer(appliedEqualizer, _playbackSpeed.value, trackGain)
+            }
         }
     }
 
@@ -764,13 +773,15 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         override val selectedId: StateFlow<String?> = _selectedOutputId.asStateFlow()
 
         override suspend fun select(id: String?) {
-            lock.withLock {
-                if (disposed || id == null) return
-                _selectedOutputId.value = id
-                // Applies now if an output is open, otherwise to the next one libVLC opens.
-                mediaPlayer.audio().setOutputDevice(null, id)
+            withContext(vlcDispatcher) {
+                lock.withLock {
+                    if (disposed || id == null) return@withContext
+                    _selectedOutputId.value = id
+                    // Applies now if an output is open, otherwise to the next one libVLC opens.
+                    mediaPlayer.audio().setOutputDevice(null, id)
+                }
+                refreshOutputs()
             }
-            refreshOutputs()
         }
     }
 
@@ -857,10 +868,12 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     actual override fun setTrackGainSource(source: TrackGainSource?) {
-        lock.withLock {
-            if (disposed) return
-            trackGainSource = source
-            applyTrackGainDirect(currentPlaylist.getOrNull(currentIndex)?.url)
+        if (disposed) return
+        trackGainSource = source
+        scope.launch(vlcDispatcher) {
+            lock.withLock {
+                if (!disposed) applyTrackGainDirect(currentPlaylist.getOrNull(currentIndex)?.url)
+            }
         }
     }
 

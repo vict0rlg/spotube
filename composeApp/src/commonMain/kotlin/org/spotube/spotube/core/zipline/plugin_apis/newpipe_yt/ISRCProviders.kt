@@ -21,9 +21,13 @@ import org.koin.core.component.inject
 import org.spotube.spotube.core.network.HttpClientFactory
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
 import org.spotube.spotube.core.tools.user_agents.UserAgents
+import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
+import org.spotube.spotube.core.network.HttpJson
 import org.spotube.spotube.core.di.injectLogger
 import org.koin.core.component.KoinComponent
 import io.ktor.client.request.get
@@ -39,6 +43,7 @@ import io.ktor.util.appendAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 
 class ISRCProviders : KoinComponent {
@@ -55,7 +60,16 @@ class ISRCProviders : KoinComponent {
     }
 
     private val httpClientFactory: HttpClientFactory by inject()
-    private val client get() = httpClientFactory.json
+    private val client: HttpClient by lazy {
+        httpClientFactory.create {
+            install(ContentNegotiation) { json(HttpJson) }
+            install(HttpTimeout) {
+                connectTimeoutMillis = 3_000
+                requestTimeoutMillis = 4_000
+                socketTimeoutMillis = 4_000
+            }
+        }
+    }
 
     private fun MetadataTrack.describe() =
         "id=$id title='$title' artists=${artists.map { it.name }} album='${album?.title}' " +
@@ -238,20 +252,25 @@ class ISRCProviders : KoinComponent {
             "soundplate" to ::soundplate,
             "ifpi" to ::ifpi,
             "musicGateway" to ::musicGateway)
-        for ((name, provider) in providers) {
-            val result = runCatching { provider(track) }
-            result.exceptionOrNull()?.let {
-                if (it is kotlinx.coroutines.CancellationException) throw it
-                logger.w(it) { "[ISRC:auto] provider $name threw" }
+        val resolved = withTimeoutOrNull(4_500) {
+            for ((name, provider) in providers) {
+                val result = runCatching { provider(track) }
+                result.exceptionOrNull()?.let {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    logger.w(it) { "[ISRC:auto] provider $name threw" }
+                }
+                val isrc = result.getOrNull()
+                logger.i { "[ISRC:auto] provider $name -> $isrc" }
+                if (isrc != null) {
+                    logger.i { "[ISRC:auto] using isrc=$isrc from $name" }
+                    return@withTimeoutOrNull isrc
+                }
             }
-            val isrc = result.getOrNull()
-            logger.i { "[ISRC:auto] provider $name -> $isrc" }
-            if (isrc != null) {
-                logger.i { "[ISRC:auto] using isrc=$isrc from $name" }
-                return isrc
-            }
+            null
         }
-        logger.w { "[ISRC:auto] no provider produced an ISRC" }
-        return null
+        if (resolved == null) {
+            logger.w { "[ISRC:auto] no provider produced an ISRC within timeout" }
+        }
+        return resolved
     }
 }

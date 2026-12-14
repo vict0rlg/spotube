@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -233,6 +234,7 @@ fun AppExpandedPlayer(
     val coverModel = playerUiState.coverModel
     var isSeeking by remember { mutableStateOf(false) }
     var seekProgress by remember { mutableFloatStateOf(playerUiState.progress) }
+    var skipJob by remember { mutableStateOf<Job?>(null) }
     val moreOptionsSheetState = rememberModalBottomSheetState(
         initialDetent = SheetDetent.Hidden,
         detents = listOf(SheetDetent.Hidden, SheetDetent.FullyExpanded)
@@ -273,12 +275,14 @@ fun AppExpandedPlayer(
 
     fun onSkipPrevious() {
         if (isJamGuest) return
-        scope.launch { audioPlayer.skipToPrevious() }
+        skipJob?.cancel()
+        skipJob = scope.launch { audioPlayer.skipToPrevious() }
     }
 
     fun onSkipNext() {
         if (isJamGuest) return
-        scope.launch { audioPlayer.skipToNext() }
+        skipJob?.cancel()
+        skipJob = scope.launch { audioPlayer.skipToNext() }
     }
 
     fun onShuffleToggle() {

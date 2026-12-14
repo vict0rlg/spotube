@@ -28,6 +28,8 @@ import org.spotube.spotube.core.audioplayer.QueueEntry
 import org.spotube.spotube.core.di.injectLogger
 import org.spotube.spotube.modules.plugin.AudioPluginSource
 import org.spotube.spotube.modules.settings.UserSettingsSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -36,6 +38,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.core.component.KoinComponent
 import kotlin.math.abs
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 data class CachedStreamUrl(
@@ -78,13 +81,15 @@ class StreamingUrlRepository(
     private val audioPlayerQueue: AudioPlayerQueue,
     private val matchedTracksRepository: TrackSourceRepository,
     private val settingsRepository: UserSettingsSource,
-    private val streamUrlCacheTtlMs: Long = 30.seconds.inWholeMilliseconds) : KoinComponent {
+    private val streamUrlCacheTtlMs: Long = 5.minutes.inWholeMilliseconds) : KoinComponent {
 
     private val logger by injectLogger<StreamingUrlRepository>()
     private val streamUrlCacheMutex = Mutex()
     private val streamUrlCache = mutableMapOf<String, CachedStreamUrl>()
     private val alternativesCacheMutex = Mutex()
     private val alternativesCache = mutableMapOf<String, CachedAlternatives>()
+    private val inFlightMutex = Mutex()
+    private val inFlightResolutions = mutableMapOf<String, CompletableDeferred<StreamInfo?>>()
 
     suspend fun resolveStreamInfo(
         trackId: String,
@@ -102,6 +107,59 @@ class StreamingUrlRepository(
     }
 
     suspend fun resolveStreamInfo(
+        track: MetadataTrack,
+        forceRefresh: Boolean = false,
+        request: StreamRequest? = null
+    ): StreamInfo? {
+        if (request != null) {
+            return resolveStreamInfoInternal(track, forceRefresh, request)
+        }
+        val key = track.id
+        while (true) {
+            var isOwner = false
+            val deferred = inFlightMutex.withLock {
+                if (forceRefresh) {
+                    inFlightResolutions.remove(key)?.cancel()
+                }
+                inFlightResolutions[key]?.takeIf { !it.isCancelled } ?: run {
+                    isOwner = true
+                    CompletableDeferred<StreamInfo?>().also { inFlightResolutions[key] = it }
+                }
+            }
+            if (isOwner) {
+                try {
+                    val result = resolveStreamInfoInternal(track, forceRefresh, request = null)
+                    deferred.complete(result)
+                    return result
+                } catch (e: Throwable) {
+                    if (e is CancellationException) {
+                        deferred.cancel(e)
+                    } else {
+                        deferred.completeExceptionally(e)
+                    }
+                    throw e
+                } finally {
+                    inFlightMutex.withLock {
+                        if (inFlightResolutions[key] === deferred) {
+                            inFlightResolutions.remove(key)
+                        }
+                    }
+                }
+            } else {
+                try {
+                    return deferred.await()
+                } catch (e: CancellationException) {
+                    // Only rethrow if our own coroutine was cancelled; otherwise the owner was
+                    // cancelled (e.g. a prefetch job) and we should retry as the new owner.
+                    if (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == false) {
+                        throw e
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveStreamInfoInternal(
         track: MetadataTrack,
         forceRefresh: Boolean = false,
         request: StreamRequest? = null

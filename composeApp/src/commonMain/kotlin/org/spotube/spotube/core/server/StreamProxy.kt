@@ -235,50 +235,68 @@ internal class StreamProxy(
         trackId: String,
         protocol: StreamProtocol
     ) {
-        logger.d { "Proxying manifest for track $trackId ($protocol): $manifestUrl" }
+        var currentUrl = manifestUrl
+        var attemptedRefresh = false
+        while (true) {
+            logger.d { "Proxying manifest for track $trackId ($protocol): $currentUrl" }
 
-        val response = runCatching {
-            httpClient.request(manifestUrl) {
-                method = HttpMethod.Get
-                call.forwardRequestHeaderIfPresent(headers, HttpHeaders.Accept)
-                call.forwardRequestHeaderIfPresent(headers, HttpHeaders.UserAgent)
+            val response = runCatching {
+                httpClient.request(currentUrl) {
+                    method = HttpMethod.Get
+                    call.forwardRequestHeaderIfPresent(headers, HttpHeaders.Accept)
+                    call.forwardRequestHeaderIfPresent(headers, HttpHeaders.UserAgent)
+                }
+            }.getOrElse { throwable ->
+                if (throwable is CancellationException) throw throwable
+                logger.w(throwable) { "Failed to fetch manifest for track $trackId" }
+                call.respond(HttpStatusCode.BadGateway, "Failed to fetch manifest")
+                return
             }
-        }.getOrElse { throwable ->
-            logger.w(throwable) { "Failed to fetch manifest for track $trackId" }
-            call.respond(HttpStatusCode.BadGateway, "Failed to fetch manifest")
+
+            if (response.status.value >= 400) {
+                logger.w { "Manifest request failed for track $trackId with status ${response.status.value}" }
+                if (response.status.value == 403 || response.status.value == 410 || response.status.value >= 400) {
+                    streamingUrlRepository.invalidateCachedStreamUrl(trackId, currentUrl)
+                    if (!attemptedRefresh) {
+                        val refreshedUrl =
+                            streamingUrlRepository.resolveStreamInfo(trackId, forceRefresh = true)?.url
+                        if (!refreshedUrl.isNullOrBlank() && refreshedUrl != currentUrl) {
+                            currentUrl = refreshedUrl
+                            attemptedRefresh = true
+                            continue
+                        }
+                    }
+                }
+                call.respond(HttpStatusCode.BadGateway, "Failed to fetch manifest")
+                return
+            }
+
+            val manifestText = response.bodyAsText()
+            val port = activePort() ?: 8080
+            val serverUrl = "http://$HOST:$port"
+            val rewrittenManifest = when (protocol) {
+                StreamProtocol.HLS -> rewriteHlsManifest(manifestText, currentUrl, serverUrl, trackId)
+                StreamProtocol.DASH -> rewriteDashManifest(manifestText, currentUrl, serverUrl, trackId)
+                else -> manifestText
+            }
+
+            val contentType = when (protocol) {
+                StreamProtocol.HLS -> ContentType("application", "vnd.apple.mpegurl")
+                StreamProtocol.DASH -> ContentType("application", "dash+xml")
+                else -> ContentType.Application.OctetStream
+            }
+
+            call.respond(object : OutgoingContent.WriteChannelContent() {
+                override val status: HttpStatusCode = HttpStatusCode.OK
+                override val contentType: ContentType = contentType
+                override val contentLength: Long = rewrittenManifest.encodeToByteArray().size.toLong()
+
+                override suspend fun writeTo(channel: io.ktor.utils.io.ByteWriteChannel) {
+                    channel.writeFully(rewrittenManifest.encodeToByteArray())
+                }
+            })
             return
         }
-
-        if (response.status.value >= 400) {
-            logger.w { "Manifest request failed for track $trackId with status ${response.status.value}" }
-            call.respond(HttpStatusCode.BadGateway, "Failed to fetch manifest")
-            return
-        }
-
-        val manifestText = response.bodyAsText()
-        val port = activePort() ?: 8080
-        val serverUrl = "http://$HOST:$port"
-        val rewrittenManifest = when (protocol) {
-            StreamProtocol.HLS -> rewriteHlsManifest(manifestText, manifestUrl, serverUrl, trackId)
-            StreamProtocol.DASH -> rewriteDashManifest(manifestText, manifestUrl, serverUrl, trackId)
-            else -> manifestText
-        }
-
-        val contentType = when (protocol) {
-            StreamProtocol.HLS -> ContentType("application", "vnd.apple.mpegurl")
-            StreamProtocol.DASH -> ContentType("application", "dash+xml")
-            else -> ContentType.Application.OctetStream
-        }
-
-        call.respond(object : OutgoingContent.WriteChannelContent() {
-            override val status: HttpStatusCode = HttpStatusCode.OK
-            override val contentType: ContentType = contentType
-            override val contentLength: Long = rewrittenManifest.encodeToByteArray().size.toLong()
-
-            override suspend fun writeTo(channel: io.ktor.utils.io.ByteWriteChannel) {
-                channel.writeFully(rewrittenManifest.encodeToByteArray())
-            }
-        })
     }
 
     private suspend fun proxySegment(
@@ -310,6 +328,9 @@ internal class StreamProxy(
 
         if (response.status.value >= 400) {
             logger.w { "Segment request failed for track $trackId with status ${response.status.value}" }
+            if (response.status.value == 403 || response.status.value == 410) {
+                streamingUrlRepository.invalidateCachedStreamUrl(trackId)
+            }
             call.respond(HttpStatusCode.BadGateway, "Failed to fetch segment")
             return
         }

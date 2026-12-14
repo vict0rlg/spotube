@@ -23,6 +23,7 @@ import co.touchlab.kermit.Logger
 import org.spotube.spotube.core.server.describeForLog
 import io.ktor.http.Url
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList.YouTube
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
@@ -35,8 +36,21 @@ private fun secondsToMs(seconds: Long): Long = if (seconds > 0) seconds * 1000 e
 actual class NewPipeService {
     private val logger = Logger.withTag("NewPipeService")
 
+    private suspend inline fun <T> withCancellableNewPipe(crossinline block: () -> T): T =
+        withContext(Dispatchers.IO) {
+            val thread = Thread.currentThread()
+            val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) NewPipeDownloader.cancelActiveCall(thread)
+            }
+            try {
+                block()
+            } finally {
+                handle?.dispose()
+            }
+        }
+
     actual suspend fun searchVideos(query: String, kind: SearchKind): List<VideoSearchResult> {
-        return withContext(Dispatchers.IO) {
+        return withCancellableNewPipe {
             val extractor = YouTube.getSearchExtractor(
                 query,
                 mutableListOf(
@@ -67,7 +81,7 @@ actual class NewPipeService {
     }
 
     actual suspend fun getVideoInfo(id: String): VideoInfo {
-        return withContext(Dispatchers.IO) {
+        return withCancellableNewPipe {
             val extractor = YouTube.getStreamExtractor("https://www.youtube.com/watch?v=$id")
             extractor.fetchPage()
 

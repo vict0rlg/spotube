@@ -19,6 +19,7 @@ package org.spotube.spotube.core.audioplayer
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okio.Path.Companion.toPath
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -178,7 +180,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     /** Loads [currentPlaylist] at [currentIndex] into the engine. Caller holds [lock]. */
-    private fun loadCurrentIntoEngineLocked(autoPlay: Boolean) {
+    private suspend fun loadCurrentIntoEngineLocked(autoPlay: Boolean) {
         val item = currentPlaylist.getOrNull(currentIndex) ?: return
         val startMs = pendingStartMs
         pendingStartMs = 0L
@@ -190,9 +192,11 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         _duration.tryEmit(item.duration)
         // The new track's loudness gain, before its audio starts.
         trackGain = trackGainSource?.gainFor(item.url) ?: 1f
-        engine.setVolume(engineVolume())
-        val bookmark = folderBookmarkFor(item.url)
-        engine.load(item.url, autoPlay, startMs, folderBookmark = bookmark?.first, relativePath = bookmark?.second)
+        withContext(Dispatchers.IO) {
+            engine.setVolume(engineVolume())
+            val bookmark = folderBookmarkFor(item.url)
+            engine.load(item.url, autoPlay, startMs, folderBookmark = bookmark?.first, relativePath = bookmark?.second)
+        }
     }
 
     private fun folderBookmarkFor(url: String): Pair<String, String>? {
@@ -210,14 +214,14 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     /** Switches to [index] and starts it. Caller holds [lock]. */
-    private fun playIndexLocked(index: Int) {
+    private suspend fun playIndexLocked(index: Int) {
         currentIndex = index
         _currentMediaItem.tryEmit(currentPlaylist[index])
         pendingStartMs = 0L
         loadCurrentIntoEngineLocked(autoPlay = true)
     }
 
-    private fun onMediaEndedLocked() {
+    private suspend fun onMediaEndedLocked() {
         if (disposed || currentPlaylist.isEmpty()) return
         _completion.tryEmit(Unit)
         when {
@@ -234,32 +238,38 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     actual override suspend fun play() {
         lock.withLock {
             if (disposed || currentPlaylist.isEmpty()) return
-            mediaSession.activate()
+            withContext(Dispatchers.Main) { mediaSession.activate() }
             if (currentIndex !in currentPlaylist.indices) {
                 currentIndex = 0
                 _currentMediaItem.tryEmit(currentPlaylist[0])
             }
-            if (engineHasMedia) engine.play() else loadCurrentIntoEngineLocked(autoPlay = true)
+            if (engineHasMedia) {
+                withContext(Dispatchers.IO) { engine.play() }
+            } else {
+                loadCurrentIntoEngineLocked(autoPlay = true)
+            }
         }
     }
 
     actual override suspend fun pause() {
         lock.withLock {
             if (disposed) return
-            engine.pause()
+            withContext(Dispatchers.IO) { engine.pause() }
         }
     }
 
     actual override suspend fun stop() {
         lock.withLock {
             if (disposed) return
-            engine.stop()
-            mediaSession.deactivate()
-            mediaSession.update(
-                _currentMediaItem.value,
-                0.0,
-                _duration.value.inWholeMilliseconds / 1000.0,
-                false)
+            withContext(Dispatchers.IO) { engine.stop() }
+            withContext(Dispatchers.Main) {
+                mediaSession.deactivate()
+                mediaSession.update(
+                    _currentMediaItem.value,
+                    0.0,
+                    _duration.value.inWholeMilliseconds / 1000.0,
+                    false)
+            }
             engineHasMedia = false
             pendingStartMs = 0L
             _position.tryEmit(Duration.ZERO)
@@ -277,7 +287,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
                 position.inWholeMilliseconds.coerceAtLeast(0)
             }
             if (engineHasMedia) {
-                engine.seekTo(targetMs)
+                withContext(Dispatchers.IO) { engine.seekTo(targetMs) }
                 // Crossfade reads the extrapolated clock: don't let it run on from before the seek.
                 positionClock.report(targetMs)
             } else {
@@ -338,7 +348,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             _shuffleMode.tryEmit(false)
             _playlist.tryEmit(currentPlaylist.toList())
 
-            engine.stop()
+            withContext(Dispatchers.IO) { engine.stop() }
             engineHasMedia = false
             pendingStartMs = 0L
             _position.tryEmit(Duration.ZERO)
@@ -355,11 +365,13 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             currentIndex = startPosition.coerceIn(0, currentPlaylist.lastIndex)
             _currentMediaItem.tryEmit(currentPlaylist[currentIndex])
             _duration.tryEmit(currentPlaylist[currentIndex].duration)
-            mediaSession.update(
-                _currentMediaItem.value,
-                0.0,
-                _duration.value.inWholeMilliseconds / 1000.0,
-                false)
+            withContext(Dispatchers.Main) {
+                mediaSession.update(
+                    _currentMediaItem.value,
+                    0.0,
+                    _duration.value.inWholeMilliseconds / 1000.0,
+                    false)
+            }
 
             if (autoPlay) {
                 loadCurrentIntoEngineLocked(autoPlay = true)

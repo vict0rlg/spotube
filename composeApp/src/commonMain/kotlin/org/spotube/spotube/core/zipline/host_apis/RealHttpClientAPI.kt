@@ -23,6 +23,8 @@ import org.spotube.plugin_interfaces.host_apis.HttpClientAPI
 import org.spotube.plugin_interfaces.host_apis.HttpMethod
 import org.spotube.plugin_interfaces.host_apis.HttpResponse
 import org.spotube.spotube.core.di.injectLogger
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
@@ -35,7 +37,15 @@ import org.spotube.spotube.core.network.github.GitHubTtl
 class RealHttpClientAPI : HttpClientAPI, KoinComponent {
     val logger by injectLogger<RealHttpClientAPI>()
     private val httpClientFactory: HttpClientFactory by inject()
-    private val httpClient get() = httpClientFactory.default
+    private val httpClient: HttpClient by lazy {
+        httpClientFactory.create {
+            install(HttpTimeout) {
+                connectTimeoutMillis = 10_000
+                requestTimeoutMillis = 15_000
+                socketTimeoutMillis = 15_000
+            }
+        }
+    }
     private val github: GitHubClient by inject()
 
     override suspend fun request(

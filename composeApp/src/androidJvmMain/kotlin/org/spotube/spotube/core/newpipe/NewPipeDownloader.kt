@@ -36,14 +36,19 @@ import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
+import java.io.InterruptedIOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class NewPipeDownloader(private val cookieJar: PersistentCookieJar) : Downloader() {
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .readTimeout(30, TimeUnit.SECONDS)
-        .connectTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
         .cookieJar(cookieJar)
         .build()
+
+    private val activeCalls = ConcurrentHashMap<Thread, okhttp3.Call>()
 
     override fun execute(request: Request): Response {
         val httpMethod = request.httpMethod()
@@ -66,7 +71,15 @@ class NewPipeDownloader(private val cookieJar: PersistentCookieJar) : Downloader
             )
         }
 
-        val response = client.newCall(requestBuilder.build()).execute()
+        val thread = Thread.currentThread()
+        if (thread.isInterrupted) throw InterruptedIOException("NewPipe request cancelled")
+        val call = client.newCall(requestBuilder.build())
+        activeCalls[thread] = call
+        val response = try {
+            call.execute()
+        } finally {
+            activeCalls.remove(thread, call)
+        }
         val responseBody = response.body.string()
         val latestUrl = response.request.url.toString()
 
@@ -92,6 +105,10 @@ class NewPipeDownloader(private val cookieJar: PersistentCookieJar) : Downloader
             if (instance != null) return
             val cookieJar = PersistentCookieJar(paths)
             instance = NewPipeDownloader(cookieJar).also { NewPipe.init(it) }
+        }
+
+        fun cancelActiveCall(thread: Thread) {
+            instance?.activeCalls?.get(thread)?.cancel()
         }
     }
 }

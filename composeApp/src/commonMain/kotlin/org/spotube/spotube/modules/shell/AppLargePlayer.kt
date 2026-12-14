@@ -95,6 +95,7 @@ import org.spotube.spotube.resources.iconsax.IconsaxVolumeCross
 import org.spotube.spotube.resources.iconsax.IconsaxVolumeHigh
 import org.spotube.spotube.resources.iconsax.IconsaxVolumeLow
 import org.spotube.spotube.resources.iconsax.SwapHorizontal2
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
@@ -171,6 +172,7 @@ fun AppLargePlayer(
     val navigationCommands: NavigationCommands = koinInject()
     var isSeeking by remember { mutableStateOf(false) }
     var seekProgress by remember { mutableFloatStateOf(playerUiState.progress) }
+    var skipJob by remember { mutableStateOf<Job?>(null) }
     var lastNonZeroVolume by remember { mutableFloatStateOf(if (playerUiState.volume > 0f) playerUiState.volume else 0.6f) }
     val coverModel = playerUiState.coverModel
 
@@ -200,12 +202,14 @@ fun AppLargePlayer(
 
     fun onSkipPrevious() {
         if (isJamGuest) return
-        scope.launch { audioPlayer.skipToPrevious() }
+        skipJob?.cancel()
+        skipJob = scope.launch { audioPlayer.skipToPrevious() }
     }
 
     fun onSkipNext() {
         if (isJamGuest) return
-        scope.launch { audioPlayer.skipToNext() }
+        skipJob?.cancel()
+        skipJob = scope.launch { audioPlayer.skipToNext() }
     }
 
     fun onShuffleToggle() {
