@@ -38,6 +38,18 @@ class RealNewPipeAudioAPI : AudioAPI, KoinComponent {
         private val isrcRegex = Regex("^[A-Z]{2}[A-Z0-9]{3}\\d{7}$")
         private const val minConfidence = 0.3f
         private const val confidentMatch = 0.6f
+
+        private val UNWANTED_KEYWORDS = listOf(
+            "live", "en vivo", "concert", "concierto", "cover", "remix",
+            "8d", "8d audio", "slowed", "reverb", "sped up", "speed up",
+            "nightcore", "karaoke", "instrumental", "acoustic", "acustico",
+            "mashup", "bootleg", "reaction", "tutorial", "shorts",
+            "1 hour", "loop", "pitched", "bass boosted"
+        )
+        private val UPLOADER_UNWANTED_KEYWORDS = setOf("karaoke", "8d", "cover")
+        private val UNWANTED_KEYWORD_REGEXES = UNWANTED_KEYWORDS.associateWith { kw ->
+            Regex("\\b${Regex.escape(kw)}\\b")
+        }
     }
 
     private val isrcProvider = ISRCProviders()
@@ -51,11 +63,22 @@ class RealNewPipeAudioAPI : AudioAPI, KoinComponent {
     private fun coreTitle(title: String): String =
         normalize(title.replace(Regex("[(\\[].*?[)\\]]"), " "))
 
-    private fun transformVideo(track: MetadataTrack, video: VideoSearchResult): AudioSource.Basic {
+    internal data class VideoScore(
+        val confidence: Float,
+        val hasUnwantedPenalty: Boolean,
+    )
+
+    internal fun scoreVideoCandidate(
+        track: MetadataTrack,
+        video: VideoSearchResult,
+        searchKind: SearchKind,
+    ): VideoScore {
         var confidence = 0f
 
         val videoTitle = normalize(video.title)
         val isTopicChannel = video.uploader.trim().endsWith("- Topic", ignoreCase = true)
+        val isVevoChannel = video.uploader.trim().endsWith("VEVO", ignoreCase = true)
+        val isYtMusicSong = searchKind == SearchKind.SONGS
         val uploader = normalize(video.uploader.replace(Regex("(?i)\\s*-\\s*topic$"), ""))
         val artistNames = track.artists.map { normalize(it.name) }.filter { it.isNotEmpty() }
         val title = coreTitle(track.title)
@@ -66,32 +89,70 @@ class RealNewPipeAudioAPI : AudioAPI, KoinComponent {
         val isArtistInTitle = artistNames.any { it in videoTitle }
         val isAlbumInTitle = track.album?.title?.let { normalize(it) }
             ?.takeIf { it.isNotEmpty() }?.let { it in videoTitle } ?: false
-        val isUploaderMatch = uploader.isNotEmpty() && artistNames.any { it in uploader || uploader in it }
+        val uploaderTokens = uploader.split(' ').filter { it.isNotEmpty() }.toSet()
+        val isUploaderMatch = uploader.isNotEmpty() && artistNames.any { artist ->
+            artist == uploader ||
+                (uploader.length >= 3 && artist.length >= 3 && (artist in uploader || uploader in artist)) ||
+                artist.split(' ').filter { it.isNotEmpty() }.let { tokens ->
+                    tokens.isNotEmpty() && tokens.all { it in uploaderTokens }
+                }
+        }
         // Unknown duration (0) must neither reward nor punish
-        val durationDiff = if (video.durationMs > 0) kotlin.math.abs(video.durationMs - track.durationMs) else Long.MAX_VALUE
+        val durationDiff = if (video.durationMs > 0 && track.durationMs > 0) {
+            kotlin.math.abs(video.durationMs - track.durationMs)
+        } else {
+            Long.MAX_VALUE
+        }
 
         if (isTitleMatch) confidence += 0.3f
         if (isUploaderMatch) confidence += 0.3f
-        if (durationDiff <= 10_000) confidence += 0.2f
-        else if (durationDiff <= 30_000) confidence += 0.1f
+        if (durationDiff <= 10_000L) confidence += 0.20f
+        else if (durationDiff <= 25_000L) confidence += 0.10f
+        else if (video.durationMs > 0 && track.durationMs > 0 && durationDiff > 60_000L) confidence -= 0.25f
+
         if (isArtistInTitle) confidence += 0.1f
         if (isAlbumInTitle) confidence += 0.1f
-        // Auto-generated "Artist - Topic" uploads are the studio audio, preferred over videos
-        if (isTopicChannel && isUploaderMatch) confidence += 0.1f
-        confidence = confidence.coerceAtMost(1f)
+        // Auto-generated "Artist - Topic" uploads and YT Music songs are studio audio, preferred over videos
+        if (isTopicChannel && isUploaderMatch) confidence += 0.25f
+        else if (isTopicChannel) confidence += 0.10f
+        if (isYtMusicSong) confidence += 0.12f
+        if (isVevoChannel && isUploaderMatch) confidence += 0.10f
+
+        val normalizedTrackContext = normalize("${track.title} ${track.album?.title.orEmpty()}")
+        var unwantedCount = 0
+        for ((kw, regex) in UNWANTED_KEYWORD_REGEXES) {
+            if (regex.containsMatchIn(normalizedTrackContext)) continue
+            val inTitle = regex.containsMatchIn(videoTitle)
+            val inUploader = kw in UPLOADER_UNWANTED_KEYWORDS && regex.containsMatchIn(uploader)
+            if (inTitle || inUploader) {
+                unwantedCount++
+            }
+        }
+        if (unwantedCount > 0) {
+            confidence -= 0.35f + (unwantedCount - 1) * 0.15f
+        }
+
+        val finalConfidence = confidence.coerceIn(0f, 1f)
+        return VideoScore(confidence = finalConfidence, hasUnwantedPenalty = unwantedCount > 0)
+    }
+
+    private fun transformVideo(
+        track: MetadataTrack,
+        video: VideoSearchResult,
+        searchKind: SearchKind,
+    ): Pair<AudioSource.Basic, Boolean> {
+        val score = scoreVideoCandidate(track, video, searchKind)
+        val confidence = score.confidence
 
         logger.i {
             "[Match] video id=${video.id} title='${video.title}' uploader='${video.uploader}' " +
-                "durationMs=${video.durationMs} url=${video.url}\n" +
+                "durationMs=${video.durationMs} kind=$searchKind url=${video.url}\n" +
                 "        vs track title='${track.title}' artists=${track.artists.map { it.name }} " +
                 "album='${track.album?.title}' durationMs=${track.durationMs}\n" +
-                "        normalized: videoTitle='$videoTitle' uploader='$uploader' coreTitle='$title' artists=$artistNames\n" +
-                "        titleMatch=$isTitleMatch uploaderMatch=$isUploaderMatch topic=$isTopicChannel " +
-                "artistInTitle=$isArtistInTitle albumInTitle=$isAlbumInTitle durationDiffMs=$durationDiff " +
-                "=> confidence=$confidence"
+                "        unwantedPenalty=${score.hasUnwantedPenalty} => confidence=$confidence"
         }
 
-        return AudioSource.Basic(
+        val source = AudioSource.Basic(
             id = video.id,
             title = video.title,
             artist = video.uploader,
@@ -104,6 +165,7 @@ class RealNewPipeAudioAPI : AudioAPI, KoinComponent {
             ),
             externalUri = "https://www.youtube.com/watch?v=${video.id}",
             confidence = confidence)
+        return source to score.hasUnwantedPenalty
     }
 
     override val supportedQualities: List<AudioFormat> = listOf(
@@ -192,11 +254,12 @@ class RealNewPipeAudioAPI : AudioAPI, KoinComponent {
         }
 
         val sources = linkedMapOf<String, AudioSource.Basic>()
+        val penalizedIds = mutableSetOf<String>()
         val searched = mutableSetOf<Pair<String, SearchKind>>()
         // Results of the text searches in YouTube's relevance order, used if nothing scores well
         val textSearchResults = linkedMapOf<String, AudioSource.Basic>()
         for ((stage, request) in plan) {
-            if (sources.values.any { it.confidence >= confidentMatch }) break
+            if (sources.values.any { it.confidence >= confidentMatch && it.id !in penalizedIds }) break
             if (!searched.add(request)) continue
             val (query, kind) = request
             val raw = runCatching { newPipeService.searchVideos(query, kind) }
@@ -205,15 +268,18 @@ class RealNewPipeAudioAPI : AudioAPI, KoinComponent {
                     logger.w(it) { "[Search] stage '$stage' failed for query '$query' ($kind)" }
                 }.getOrDefault(emptyList())
             logger.i { "[Search] stage '$stage' query='$query' kind=$kind -> ${raw.size} results: $raw" }
-            val scored = raw.map { transformVideo(track, it) }
+            val scored = raw.map { transformVideo(track, it, kind) }
             logger.i {
-                "[Search] stage '$stage' best confidence=${scored.maxOfOrNull { it.confidence }} " +
-                    "(need >= $confidentMatch to stop)"
+                "[Search] stage '$stage' best confidence=${scored.maxOfOrNull { it.first.confidence }} " +
+                    "(need >= $confidentMatch without unwanted penalty to stop)"
             }
-            if (stage != "isrc") scored.forEach { if (it.id !in textSearchResults) textSearchResults[it.id] = it }
-            scored.forEach { s ->
+            if (stage != "isrc") scored.forEach { (s, _) -> if (s.id !in textSearchResults) textSearchResults[s.id] = s }
+            scored.forEach { (s, hasPenalty) ->
                 val existing = sources[s.id]
-                if (existing == null || existing.confidence < s.confidence) sources[s.id] = s
+                if (existing == null || existing.confidence < s.confidence) {
+                    sources[s.id] = s
+                    if (hasPenalty) penalizedIds.add(s.id) else penalizedIds.remove(s.id)
+                }
             }
         }
 
