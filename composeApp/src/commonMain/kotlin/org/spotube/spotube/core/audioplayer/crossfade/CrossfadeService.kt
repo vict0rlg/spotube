@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,7 +73,8 @@ class CrossfadeService(
     /** True while in a Jam room: guests follow the host's clock, so neither side crossfades. */
     jamActive: Flow<Boolean>?,
     private val hints: TransitionHints? = null,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)) {
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val onGaplessWarmup: (suspend (MediaItem) -> Unit)? = null) {
     private val log = Logger.withTag("CrossfadeService")
     private val support: CrossfadeSupport? = audioPlayer.crossfadeSupport
 
@@ -104,7 +106,11 @@ class CrossfadeService(
                 }.distinctUntilChanged().collectLatest { mode ->
                     when {
                         mode.fade > Duration.ZERO -> watch(support, mode.fade)
-                        mode.smart && hints != null -> watchSilence(support, hints)
+                        mode.smart && hints != null -> coroutineScope {
+                            if (onGaplessWarmup != null) launch { watchGaplessWarmup(support, onGaplessWarmup) }
+                            watchSilence(support, hints)
+                        }
+                        mode != Mode.OFF && onGaplessWarmup != null -> watchGaplessWarmup(support, onGaplessWarmup)
                     }
                 }
             }
@@ -137,7 +143,8 @@ class CrossfadeService(
             }
             val fadeStart = plan.handOverAt
             val position = support.mainPosition()
-            val untilPrepare = fadeStart - CROSSFADE_PREPARE_LEAD - position
+            val prepareLead = effectivePrepareLead(duration, fade)
+            val untilPrepare = fadeStart - prepareLead - position
             when {
                 untilPrepare > Duration.ZERO -> delay(untilPrepare.coerceAtMost(IDLE_POLL))
                 position >= fadeStart -> {
@@ -145,6 +152,38 @@ class CrossfadeService(
                     skippedUrl = current.url
                 }
                 else -> if (!crossfade(support, current, plan, fade, duration)) skippedUrl = current.url
+            }
+        }
+    }
+
+    /** Warms up the next track's stream ~12s before the current track ends in gapless mode. */
+    private suspend fun watchGaplessWarmup(
+        support: CrossfadeSupport,
+        warmup: suspend (MediaItem) -> Unit
+    ) {
+        var warmedKey: String? = null
+        while (scope.isActive) {
+            val current = audioPlayer.currentMediaItemFlow.value
+            val duration = audioPlayer.durationFlow.value.takeIf { it > Duration.ZERO } ?: current?.duration ?: Duration.ZERO
+            val nextIndex = naturalNextIndex(audioPlayer.playlistFlow.value, current, audioPlayer.loopStateFlow.value)
+            val next = nextIndex?.let { audioPlayer.playlistFlow.value.getOrNull(it) }
+            if (current == null || next == null || duration <= Duration.ZERO) {
+                delay(IDLE_POLL)
+                continue
+            }
+            val key = "${current.url}->${next.url}"
+            if (key == warmedKey) {
+                delay(IDLE_POLL)
+                continue
+            }
+            val position = support.mainPosition()
+            val untilWarmup = duration - CROSSFADE_PREPARE_LEAD - position
+            if (untilWarmup > Duration.ZERO) {
+                delay(untilWarmup.coerceAtMost(IDLE_POLL))
+            } else {
+                warmedKey = key
+                runCatching { warmup(next) }
+                    .onFailure { e -> log.w(e) { "Gapless warmup failed for ${next.title}" } }
             }
         }
     }

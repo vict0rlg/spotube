@@ -29,6 +29,13 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -42,7 +49,8 @@ import okio.use
 
 @Serializable
 data class CacheIndex(
-    val entries: List<CacheEntry> = emptyList()
+    val entries: List<CacheEntry> = emptyList(),
+    val rangeEntries: List<RangeChunkEntry> = emptyList()
 )
 
 @Serializable
@@ -51,7 +59,31 @@ data class CacheEntry(
     val filename: String,
     val sizeBytes: Long,
     val createdAtMs: Long,
-    val contentType: String = "application/octet-stream")
+    val contentType: String = "application/octet-stream",
+    val lastAccessedAtMs: Long = createdAtMs)
+
+@Serializable
+data class RangeChunkEntry(
+    val trackId: String,
+    val start: Long,
+    val endInclusive: Long,
+    val totalLength: Long? = null,
+    val filename: String,
+    val contentType: String = "application/octet-stream",
+    val createdAtMs: Long,
+    val lastAccessedAtMs: Long = createdAtMs
+) {
+    val sizeBytes: Long get() = endInclusive - start + 1
+}
+
+data class CachedRangeHit(
+    val filePath: Path,
+    val start: Long,
+    val endInclusive: Long,
+    val totalLength: Long?,
+    val contentType: String,
+    val chunkStart: Long
+)
 
 class CacheManager(
     private val paths: Paths,
@@ -59,6 +91,10 @@ class CacheManager(
     private val fileSystem: FileSystem = FileSystem.SYSTEM
     private val cacheMutex: Mutex = Mutex()
     private val json: Json = Json { ignoreUnknownKeys = true }
+    private val touchScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val pendingEntryTouches = mutableMapOf<String, Long>()
+    private val pendingRangeTouches = mutableMapOf<String, Long>()
+    private var touchFlushJob: Job? = null
 
     private val _committed = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 16)
 
@@ -67,6 +103,8 @@ class CacheManager(
 
     companion object {
         private val cacheIndexFileName = "cache_index.json".toPath()
+        const val DEFAULT_LRU_CACHE_LIMIT_MB = 500L
+        private const val TOUCH_DEBOUNCE_MS = 2000L
     }
 
     private fun resolveCacheFolder(): String? {
@@ -106,6 +144,48 @@ class CacheManager(
         }
     }
 
+    private fun scheduleTouchEntry(trackId: String) {
+        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        touchScope.launch {
+            pendingEntryTouches[trackId] = now
+            scheduleTouchFlush()
+        }
+    }
+
+    private fun scheduleTouchRange(filename: String) {
+        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        touchScope.launch {
+            pendingRangeTouches[filename] = now
+            scheduleTouchFlush()
+        }
+    }
+
+    private fun scheduleTouchFlush() {
+        touchFlushJob?.cancel()
+        touchFlushJob = touchScope.launch {
+            delay(TOUCH_DEBOUNCE_MS)
+            val entryTouches = pendingEntryTouches.toMap().also { pendingEntryTouches.clear() }
+            val rangeTouches = pendingRangeTouches.toMap().also { pendingRangeTouches.clear() }
+            if (entryTouches.isEmpty() && rangeTouches.isEmpty()) return@launch
+            cacheMutex.withLock {
+                val index = readCacheIndex()
+                val updatedEntries = index.entries.map { entry ->
+                    val touched = entryTouches[entry.trackId]
+                    if (touched != null && touched > entry.lastAccessedAtMs) {
+                        entry.copy(lastAccessedAtMs = touched)
+                    } else entry
+                }
+                val updatedRanges = index.rangeEntries.map { chunk ->
+                    val touched = rangeTouches[chunk.filename]
+                    if (touched != null && touched > chunk.lastAccessedAtMs) {
+                        chunk.copy(lastAccessedAtMs = touched)
+                    } else chunk
+                }
+                writeCacheIndex(index.copy(entries = updatedEntries, rangeEntries = updatedRanges))
+            }
+        }
+    }
+
     fun findCachedEntry(trackId: String): Pair<Path, CacheEntry>? {
         return runCatching {
             val index = readCacheIndex()
@@ -118,8 +198,83 @@ class CacheManager(
             if (size != null && size != entry.sizeBytes) return null
             // A stale SAF grant or a read-only custom folder must not prevent upstream playback.
             fileSystem.source(filePath).close()
+            scheduleTouchEntry(trackId)
             filePath to entry
         }.getOrNull()
+    }
+
+    fun findCachedRange(trackId: String, start: Long, endInclusive: Long?): CachedRangeHit? {
+        findCachedEntry(trackId)?.let { (filePath, entry) ->
+            val end = (endInclusive ?: (entry.sizeBytes - 1)).coerceAtMost(entry.sizeBytes - 1)
+            if (start in 0..end) {
+                return CachedRangeHit(
+                    filePath = filePath,
+                    start = start,
+                    endInclusive = end,
+                    totalLength = entry.sizeBytes,
+                    contentType = entry.contentType,
+                    chunkStart = 0L
+                )
+            }
+        }
+        return runCatching {
+            val index = readCacheIndex()
+            val chunk = index.rangeEntries.firstOrNull { c ->
+                c.trackId == trackId &&
+                    c.start <= start &&
+                    (if (endInclusive != null) c.endInclusive >= endInclusive else c.endInclusive >= start)
+            } ?: return null
+            val filePath = resolveCacheDir() / chunk.filename.toPath()
+            if (!fileSystem.exists(filePath)) return null
+            val size = fileSystem.metadataOrNull(filePath)?.size
+            if (size != null && size != chunk.sizeBytes) return null
+            fileSystem.source(filePath).close()
+            scheduleTouchRange(chunk.filename)
+            val actualEnd = (endInclusive ?: chunk.endInclusive).coerceAtMost(chunk.endInclusive)
+            CachedRangeHit(
+                filePath = filePath,
+                start = start,
+                endInclusive = actualEnd,
+                totalLength = chunk.totalLength,
+                contentType = chunk.contentType,
+                chunkStart = chunk.start
+            )
+        }.getOrNull()
+    }
+
+    suspend fun storeCachedRange(
+        trackId: String,
+        start: Long,
+        endInclusive: Long,
+        totalLength: Long?,
+        contentType: String?,
+        tempFile: Path
+    ) {
+        if (endInclusive < start) return
+        val safeTrackId = trackId.sanitizeFilenamePart().ifBlank { "unknown" }
+        val relPath = "chunks/$safeTrackId/$start-$endInclusive.chunk"
+        val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
+        val entry = RangeChunkEntry(
+            trackId = trackId,
+            start = start,
+            endInclusive = endInclusive,
+            totalLength = totalLength,
+            filename = relPath,
+            contentType = contentType ?: "application/octet-stream",
+            createdAtMs = now,
+            lastAccessedAtMs = now
+        )
+        cacheMutex.withLock {
+            val cacheDir = resolveCacheDir()
+            val dest = cacheDir / relPath.toPath()
+            fileSystem.createDirectories(dest.parent ?: cacheDir)
+            fileSystem.atomicMove(tempFile, dest)
+            val index = readCacheIndex()
+            writeCacheIndex(index.copy(
+                rangeEntries = index.rangeEntries.filter { it.filename != relPath } + entry
+            ))
+        }
+        evictIfNeeded()
     }
 
     suspend fun invalidateCacheEntry(trackId: String) {
@@ -142,29 +297,41 @@ class CacheManager(
     }
 
     suspend fun evictIfNeeded() {
-        val limitMB = resolveSizeLimitMB()
-        if (limitMB <= 0L) return
+        val configuredLimitMB = resolveSizeLimitMB()
+        val limitMB = if (configuredLimitMB <= 0L) DEFAULT_LRU_CACHE_LIMIT_MB else configuredLimitMB
 
         cacheMutex.withLock {
             val cacheDir = resolveCacheDir()
             if (!fileSystem.exists(cacheDir)) return
 
             val index = readCacheIndex()
-            val sorted = index.entries.sortedBy { it.createdAtMs }.toMutableList()
+            val remainingEntries = index.entries.toMutableList()
+            val remainingRanges = index.rangeEntries.toMutableList()
 
-            var totalSize = sorted.sumOf { it.sizeBytes }
+            data class Evictable(val isRange: Boolean, val key: String, val filename: String, val sizeBytes: Long, val lastAccessedAtMs: Long)
+            val allItems = (
+                remainingEntries.map { Evictable(false, it.trackId, it.filename, it.sizeBytes, it.lastAccessedAtMs) } +
+                    remainingRanges.map { Evictable(true, it.filename, it.filename, it.sizeBytes, it.lastAccessedAtMs) }
+                ).sortedBy { it.lastAccessedAtMs }.toMutableList()
+
+            var totalSize = allItems.sumOf { it.sizeBytes }
             val limitBytes = limitMB * 1024 * 1024
 
-            while (totalSize > limitBytes && sorted.isNotEmpty()) {
-                val entry = sorted.removeFirst()
-                val filePath = cacheDir / entry.filename.toPath()
+            while (totalSize > limitBytes && allItems.isNotEmpty()) {
+                val item = allItems.removeFirst()
+                val filePath = cacheDir / item.filename.toPath()
                 if (fileSystem.exists(filePath)) {
                     fileSystem.delete(filePath)
                 }
-                totalSize -= entry.sizeBytes
+                if (item.isRange) {
+                    remainingRanges.removeAll { it.filename == item.key }
+                } else {
+                    remainingEntries.removeAll { it.trackId == item.key }
+                }
+                totalSize -= item.sizeBytes
             }
 
-            writeCacheIndex(index.copy(entries = sorted))
+            writeCacheIndex(index.copy(entries = remainingEntries, rangeEntries = remainingRanges))
         }
     }
 
@@ -202,6 +369,7 @@ class CacheManager(
     }
 
     suspend fun serveCacheGet(call: ApplicationCall, filePath: Path, entry: CacheEntry) {
+        scheduleTouchEntry(entry.trackId)
         val fileSize = entry.sizeBytes
         val rangeHeader = call.request.headers[HttpHeaders.Range]
 
@@ -243,6 +411,25 @@ class CacheManager(
             }.build()
             override suspend fun writeTo(channel: io.ktor.utils.io.ByteWriteChannel) {
                 streamFileRange(fileSystem, filePath, 0, fileSize, channel)
+            }
+        })
+    }
+
+    suspend fun serveCachedRange(call: ApplicationCall, hit: CachedRangeHit) {
+        val length = hit.endInclusive - hit.start + 1
+        val totalStr = hit.totalLength?.toString() ?: "*"
+        val contentRange = "bytes ${hit.start}-${hit.endInclusive}/$totalStr"
+        val ct = runCatching { ContentType.parse(hit.contentType) }.getOrDefault(ContentType.Application.OctetStream)
+        call.respond(object : OutgoingContent.WriteChannelContent() {
+            override val status: HttpStatusCode = HttpStatusCode.PartialContent
+            override val contentLength: Long = length
+            override val contentType: ContentType = ct
+            override val headers: Headers = HeadersBuilder().apply {
+                append(HttpHeaders.ContentRange, contentRange)
+                append(HttpHeaders.AcceptRanges, "bytes")
+            }.build()
+            override suspend fun writeTo(channel: io.ktor.utils.io.ByteWriteChannel) {
+                streamFileRange(fileSystem, hit.filePath, hit.start - hit.chunkStart, length, channel)
             }
         })
     }

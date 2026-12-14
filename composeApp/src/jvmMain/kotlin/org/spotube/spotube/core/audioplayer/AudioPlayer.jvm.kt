@@ -38,6 +38,8 @@ import kotlinx.coroutines.launch
 import org.koin.core.component.KoinComponent
 import org.spotube.spotube.core.DebugConfig
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
+import org.koin.core.context.GlobalContext
+import org.spotube.spotube.core.server.StreamingUrlRepository
 import uk.co.caprica.vlcj.factory.discovery.NativeDiscovery
 import uk.co.caprica.vlcj.medialist.MediaList
 import uk.co.caprica.vlcj.player.base.MediaPlayer
@@ -72,6 +74,9 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var mediaPlayerFactory: MediaPlayerFactory
+    private val vlcTailDispatcher = Dispatchers.IO.limitedParallelism(1)
+    @Volatile
+    private var pendingRecoverySeekMs: Long? = null
 
     private var audioListPlayerComponent: AudioListPlayerComponent
 
@@ -154,6 +159,14 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             "--aout=any",
             "--no-osd",
             "--no-snapshot-preview",
+            "--audio-filter=compressor",
+            "--compressor-rms-peak=0.2",
+            "--compressor-attack=25.0",
+            "--compressor-release=250.0",
+            "--compressor-threshold=-16.0",
+            "--compressor-ratio=3.0",
+            "--compressor-knee=4.0",
+            "--compressor-makeup-gain=2.0",
             // VLC decodes this far ahead of the speakers, and the equalizer runs before that
             // buffer: the default 1000 ms made equalizer changes audibly late.
             "--network-caching=$VLC_CACHING_MS",
@@ -182,6 +195,15 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
                 hasStartedPlayback = true
                 _playerState.tryEmit(PlayerState.PLAYING)
                 volumeReapplyCount.set(0)
+                val seekMs = pendingRecoverySeekMs
+                if (seekMs != null) {
+                    pendingRecoverySeekMs = null
+                    mediaPlayer.submit {
+                        if (!disposed) {
+                            mediaPlayer.controls().setTime(seekMs)
+                        }
+                    }
+                }
                 mediaPlayer.submit { if (!disposed) mediaPlayer.audio().setVolume(fadedVlcVolume()) }
             }
 
@@ -304,6 +326,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
         mediaListPlayer.list().setMediaList(mediaList.newMediaListRef())
         startPositionPolling()
+        startStallWatchdog()
         startOutputPolling()
     }
 
@@ -661,23 +684,31 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         }
 
         override suspend fun start(item: MediaItem, start: Duration) {
-            if (released) return
-            val seconds = start.inWholeMilliseconds / 1000.0
-            player.media().play(item.toMrl(), ":start-time=$seconds")
+            withContext(vlcTailDispatcher) {
+                if (released) return@withContext
+                val seconds = start.inWholeMilliseconds / 1000.0
+                player.media().play(item.toMrl(), ":start-time=$seconds")
+            }
         }
 
         override suspend fun pause() {
-            if (!released) player.controls().setPause(true)
+            withContext(vlcTailDispatcher) {
+                if (!released) player.controls().setPause(true)
+            }
         }
 
         override suspend fun resume() {
-            if (released) return
-            player.controls().setPause(false)
-            if (speed != 1f) player.controls().setRate(speed)
+            withContext(vlcTailDispatcher) {
+                if (released) return@withContext
+                player.controls().setPause(false)
+                if (speed != 1f) player.controls().setRate(speed)
+            }
         }
 
         override suspend fun seekTo(position: Duration) {
-            if (!released) player.controls().setTime(position.inWholeMilliseconds)
+            withContext(vlcTailDispatcher) {
+                if (!released) player.controls().setTime(position.inWholeMilliseconds)
+            }
         }
 
         override suspend fun position(): Duration =
@@ -689,14 +720,90 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             released || player.status().state().let { it == State.ENDED || it == State.ERROR || it == State.STOPPED }
 
         override suspend fun setGain(gain: Float) {
-            if (!released) player.audio().setVolume(vlcVolume(userVolume * libVlcVolumeFor(gain, trackGain)))
+            withContext(vlcTailDispatcher) {
+                if (!released) player.audio().setVolume(vlcVolume(userVolume * libVlcVolumeFor(gain, trackGain)))
+            }
         }
 
         override fun release() {
             if (released) return
             released = true
-            runCatching { player.controls().stop() }
-            runCatching { player.release() }
+            scope.launch(vlcTailDispatcher) {
+                runCatching { player.controls().stop() }
+                runCatching { player.release() }
+            }
+        }
+    }
+
+    private fun startStallWatchdog() {
+        scope.launch(Dispatchers.Default) {
+            var lastUrl: String? = null
+            var lastPos = Duration.ZERO
+            var stallSeconds = 0
+            var recoveryAttempts = 0
+            val maxRecoveryAttempts = 2
+            val stallTimeoutSeconds = 8
+
+            while (isActive && !disposed) {
+                delay(1.seconds)
+                if (disposed) break
+
+                val state = playerStateFlow.value
+                val currentItem = _currentMediaItem.value
+                val currentUrl = currentItem?.url
+                if (currentUrl != lastUrl) {
+                    lastUrl = currentUrl
+                    lastPos = _position.value
+                    stallSeconds = 0
+                    recoveryAttempts = 0
+                    continue
+                }
+
+                if (state == PlayerState.PAUSED || state == PlayerState.IDLE || state == PlayerState.COMPLETED || currentItem == null) {
+                    stallSeconds = 0
+                    lastPos = _position.value
+                    continue
+                }
+
+                val currentPos = _position.value
+                val isStalled = state == PlayerState.BUFFERING || (state == PlayerState.PLAYING && currentPos == lastPos)
+                lastPos = currentPos
+
+                if (!isStalled) {
+                    stallSeconds = 0
+                    continue
+                }
+
+                stallSeconds++
+                if (stallSeconds >= stallTimeoutSeconds && recoveryAttempts < maxRecoveryAttempts) {
+                    recoveryAttempts++
+                    stallSeconds = 0
+                    val resumePosition = currentPos
+                    val koin = GlobalContext.getOrNull()
+                    val urlRepo = koin?.getOrNull<StreamingUrlRepository>()
+                    val queue = koin?.getOrNull<AudioPlayerQueue>()
+                    val track = queue?.queueFlow?.value
+                        ?.filterIsInstance<QueueEntry.StreamingTrack>()
+                        ?.firstOrNull { currentItem.url.contains(it.track.id) }
+                        ?.track
+
+                    if (urlRepo != null && track != null) {
+                        val nextCandidate = runCatching {
+                            urlRepo.advanceToNextCandidate(track, currentItem.url)
+                        }.getOrNull()
+                        if (nextCandidate != null) {
+                            pendingRecoverySeekMs = resumePosition.inWholeMilliseconds.takeIf { it > 0 }
+                            withContext(vlcDispatcher) {
+                                lock.withLock {
+                                    if (!disposed) {
+                                        mediaPlayer.media().play(currentItem.toMrl())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

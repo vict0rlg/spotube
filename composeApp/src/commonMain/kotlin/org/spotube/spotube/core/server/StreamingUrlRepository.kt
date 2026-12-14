@@ -90,6 +90,9 @@ class StreamingUrlRepository(
     private val alternativesCache = mutableMapOf<String, CachedAlternatives>()
     private val inFlightMutex = Mutex()
     private val inFlightResolutions = mutableMapOf<String, CompletableDeferred<StreamInfo?>>()
+    private val failedCandidatesMutex = Mutex()
+    private val failedUrlsByTrack = mutableMapOf<String, MutableMap<String, Long>>()
+    private val failedSourceIdsByTrack = mutableMapOf<String, MutableMap<String, Long>>()
 
     suspend fun resolveStreamInfo(
         trackId: String,
@@ -104,6 +107,65 @@ class StreamingUrlRepository(
             return null
         }
         return resolveStreamInfo(queueEntry.track, forceRefresh)
+    }
+
+    suspend fun advanceToNextCandidate(track: MetadataTrack, failedUrl: String?): StreamInfo? {
+        val trackId = track.id
+        val now = Clock.System.now().toEpochMilliseconds()
+        val failTtlMs = 5.minutes.inWholeMilliseconds
+
+        streamUrlCacheMutex.withLock {
+            streamUrlCache.remove(trackId)
+        }
+
+        if (!failedUrl.isNullOrBlank()) {
+            failedCandidatesMutex.withLock {
+                val urls = failedUrlsByTrack.getOrPut(trackId) { mutableMapOf() }
+                urls.entries.removeAll { it.value <= now }
+                urls[failedUrl] = now + failTtlMs
+            }
+        }
+
+        val audioPlugin = pluginManager.selectedAudioPlugin.value ?: return null
+        val settings = settingsRepository.userSettings.value
+        val preferredFormat = settings.streamingMusicFormat
+        val preferredQuality = settings.streamingMusicQuality
+
+        val sources = alternativesCacheMutex.withLock {
+            alternativesCache[trackId]?.takeIf { it.pluginId == audioPlugin.pluginId }?.sources
+        } ?: runCatching {
+            audioPlugin.use { audioAPI.getStreamsByTrack(track) }
+        }.getOrNull()?.also { fetched ->
+            alternativesCacheMutex.withLock {
+                alternativesCache[trackId] = CachedAlternatives(audioPlugin.pluginId, fetched)
+            }
+        } ?: return null
+
+        val (failedUrls, failedSources) = failedCandidatesMutex.withLock {
+            val u = failedUrlsByTrack[trackId]?.apply { entries.removeAll { it.value <= now } }?.keys?.toSet().orEmpty()
+            val s = failedSourceIdsByTrack[trackId]?.apply { entries.removeAll { it.value <= now } }?.keys?.toSet().orEmpty()
+            u to s
+        }
+
+        for (source in sources.filterIsInstance<AudioSource.Streamed>()) {
+            if (source.id in failedSources) continue
+            val remaining = source.streams.filter { it.url !in failedUrls }
+            if (remaining.isEmpty()) {
+                failedCandidatesMutex.withLock {
+                    failedSourceIdsByTrack.getOrPut(trackId) { mutableMapOf() }[source.id] = now + failTtlMs
+                }
+                continue
+            }
+            val selected = selectPreferredAudioStream(remaining, preferredFormat, preferredQuality) ?: remaining.firstOrNull()
+            if (selected != null) {
+                val info = selected.toStreamInfo()
+                cacheStreamInfo(trackId, info, preferredFormat, preferredQuality, source, selected, audioPlugin.pluginId)
+                logger.i { "[Failover $trackId] switched to candidate source=${source.id} codec=${info.codec} ${urlSummary(info.url)}" }
+                return info
+            }
+        }
+        logger.w { "[Failover $trackId] no remaining stream candidates" }
+        return null
     }
 
     suspend fun resolveStreamInfo(

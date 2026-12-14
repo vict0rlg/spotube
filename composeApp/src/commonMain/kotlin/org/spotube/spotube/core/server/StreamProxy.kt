@@ -80,6 +80,7 @@ internal class StreamProxy(
 
     /** Tracks whose response is being written to the music cache right now: one writer per track. */
     private val cacheWriters = mutableSetOf<String>()
+    private val rangeWriters = mutableSetOf<String>()
     private val streamingMutex = Mutex()
 
     private fun getTrackMetadata(trackId: String): MetadataTrack? {
@@ -115,6 +116,19 @@ internal class StreamProxy(
                     else -> call.respond(HttpStatusCode.MethodNotAllowed)
                 }
                 return
+            }
+
+            if (requestMethod == HttpMethod.Get) {
+                val rangeHeader = call.request.headers[HttpHeaders.Range]
+                val reqRange = rangeHeader?.let { parseRequestRange(it) }
+                if (reqRange != null) {
+                    val rangeHit = cacheManager.findCachedRange(trackId, reqRange.first, reqRange.second)
+                    if (rangeHit != null) {
+                        logger.d { "Serving range ${reqRange.first}-${reqRange.second} for $trackId from chunk cache" }
+                        cacheManager.serveCachedRange(call, rangeHit)
+                        return
+                    }
+                }
             }
 
             val isFirstRequest = streamingMutex.withLock {
@@ -467,11 +481,19 @@ internal class StreamProxy(
         } else {
             null
         }
+        val partialRange = if (upstream.status == HttpStatusCode.PartialContent && wholeFileRangeTotal == null) {
+            parseContentRange(downstreamHeaders[HttpHeaders.ContentRange])
+        } else {
+            null
+        }
         val wantsCache = requestMethod == HttpMethod.Get && isCachingEnabled() &&
                 (upstream.status == HttpStatusCode.OK || wholeFileRangeTotal != null)
+        val wantsRangeCache = !wantsCache && requestMethod == HttpMethod.Get && isCachingEnabled() && partialRange != null
         // Two responses writing one file corrupt it (a prefetch and the player's own request can
         // overlap): only the first writes, the other just streams.
         val doCache = wantsCache && streamingMutex.withLock { cacheWriters.add(trackId) }
+        val rangeKey = if (wantsRangeCache) "$trackId:${partialRange!!.first}-${partialRange.second}" else null
+        val doRangeCache = wantsRangeCache && rangeKey != null && streamingMutex.withLock { rangeWriters.add(rangeKey) }
         if (wantsCache && !doCache) logger.d { "Track $trackId is already being cached; streaming without caching" }
         val cacheTrack = if (doCache) getTrackMetadata(trackId) else null
         val cacheFilename = if (cacheTrack != null) {
@@ -484,10 +506,11 @@ internal class StreamProxy(
         // the claim of another request that took over the track in between.
         var writerReleased = false
         val releaseWriter: suspend () -> Unit = {
-            if (doCache) streamingMutex.withLock {
+            if (doCache || doRangeCache) streamingMutex.withLock {
                 if (!writerReleased) {
                     writerReleased = true
-                    cacheWriters.remove(trackIdForCache)
+                    if (doCache) cacheWriters.remove(trackIdForCache)
+                    if (doRangeCache && rangeKey != null) rangeWriters.remove(rangeKey)
                 }
             }
         }
@@ -527,17 +550,24 @@ internal class StreamProxy(
                 }
 
                 private suspend fun writeBody(channel: io.ktor.utils.io.ByteWriteChannel) {
-                    if (cacheFilename == null) {
+                    if (cacheFilename == null && !doRangeCache) {
                         upstream.bodyAsChannel().copyTo(channel)
                         return
                     }
 
                     val cacheDirAndFile = runCatching {
                         val dir = cacheManager.resolveCacheDir()
-                        fileSystem.createDirectories(dir)
-                        // Written beside the final name and moved there once complete, so a cut-off download
-                        // never replaces or truncates a cached file.
-                        dir to (dir / "$cacheFilename.part".toPath())
+                        if (doRangeCache && partialRange != null) {
+                            val safeTrack = trackIdForCache.sanitizeFilenamePart().ifBlank { "unknown" }
+                            val chunkDir = dir / "chunks/$safeTrack".toPath()
+                            fileSystem.createDirectories(chunkDir)
+                            chunkDir to (chunkDir / "${partialRange.first}-${partialRange.second}.part".toPath())
+                        } else {
+                            fileSystem.createDirectories(dir)
+                            // Written beside the final name and moved there once complete, so a cut-off download
+                            // never replaces or truncates a cached file.
+                            dir to (dir / "$cacheFilename.part".toPath())
+                        }
                     }.onFailure { error ->
                         logger.w(error) { "Audio cache is unavailable; streaming without caching track $trackId" }
                     }.getOrNull()
@@ -584,7 +614,23 @@ internal class StreamProxy(
                             logger.w(error) { "Audio cache close failed for track $trackId" }
                         }
 
-                        if (streamComplete && cacheWritable &&
+                        if (streamComplete && cacheWritable && doRangeCache && partialRange != null &&
+                            totalBytes == (partialRange.second - partialRange.first + 1)
+                        ) {
+                            try {
+                                cacheManager.storeCachedRange(
+                                    trackId = trackIdForCache,
+                                    start = partialRange.first,
+                                    endInclusive = partialRange.second,
+                                    totalLength = partialRange.third,
+                                    contentType = cacheContentType,
+                                    tempFile = cacheFile!!
+                                )
+                                cacheCommitted = true
+                            } catch (error: Exception) {
+                                logger.w(error) { "Could not index cached range for track $trackId" }
+                            }
+                        } else if (streamComplete && cacheWritable && cacheFilename != null &&
                             (expectedLength == null || expectedLength == totalBytes)
                         ) {
                             try {
@@ -740,6 +786,24 @@ internal fun wholeFileRangeTotal(contentRange: String?): Long? {
     val end = match.groupValues[1].toLongOrNull() ?: return null
     val total = match.groupValues[2].toLongOrNull() ?: return null
     return total.takeIf { it > 0 && end == it - 1 }
+}
+
+internal fun parseRequestRange(rangeHeader: String): Pair<Long, Long?>? {
+    val match = Regex("""bytes=(\d+)-(\d*)""", RegexOption.IGNORE_CASE).find(rangeHeader.trim()) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val end = match.groupValues[2].takeIf { it.isNotEmpty() }?.toLongOrNull()
+    if (end != null && end < start) return null
+    return start to end
+}
+
+internal fun parseContentRange(contentRange: String?): Triple<Long, Long, Long?>? {
+    val match = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+        .matchEntire(contentRange?.trim() ?: return null) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val end = match.groupValues[2].toLongOrNull() ?: return null
+    if (end < start) return null
+    val total = match.groupValues[3].toLongOrNull()
+    return Triple(start, end, total)
 }
 
 /** Whether a `Range` request header asks for the file from its first byte (`bytes=0-...`). */
